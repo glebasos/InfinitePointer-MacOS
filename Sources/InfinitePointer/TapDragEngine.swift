@@ -84,6 +84,11 @@ final class TapDragEngine {
     private var lastContacts = 0
     private var lastStyleCheck: Double = 0
     private var buttonDownSince: Double = 0
+    /// Whether more than one finger has been on the pad since it was last
+    /// clear. Fingers do not leave together at the end of a two-finger scroll,
+    /// so the tail of one looks exactly like a short stationary tap — and
+    /// without this, scrolling and then moving the pointer starts a drag.
+    private var sawMultipleContacts = false
 
     // MARK: Shared with the main thread
 
@@ -158,6 +163,8 @@ final class TapDragEngine {
             x /= Float(count)
             y /= Float(count)
         }
+        if count > 1 { sawMultipleContacts = true }
+        defer { if count == 0 { sawMultipleContacts = false } }
 
         // Reading preferences is an IPC round trip and must not happen on this
         // thread. Hand it to the main thread, only when a touch sequence starts,
@@ -205,8 +212,15 @@ final class TapDragEngine {
         case .touch:
             if count == 0 {
                 let held = timestamp - phaseSince
-                let wasTap = held <= K.tapMaxDuration && travel <= K.tapMaxTravel
-                Trace.drag.debug("tap ended after \(Int(held * 1000)) ms, travel \(self.travel) → \(wasTap ? "armed" : "not a tap", privacy: .public)")
+                // A gesture is only over when the pad is empty, not when it is
+                // down to its last finger.
+                let wasTap = held <= K.tapMaxDuration
+                    && travel <= K.tapMaxTravel
+                    && !sawMultipleContacts
+                let verdict = wasTap ? "armed"
+                    : sawMultipleContacts ? "not a tap (tail of a multi-finger gesture)"
+                    : "not a tap"
+                Trace.drag.debug("tap ended after \(Int(held * 1000)) ms, travel \(self.travel) → \(verdict, privacy: .public)")
                 phase = wasTap ? .armed : .idle
                 armedAt = timestamp
             } else if count > 1 {

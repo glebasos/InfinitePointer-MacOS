@@ -70,6 +70,13 @@ contact stream that drives edge continuation is watched for tap → gap → hold
   you actually start moving
 - the pad clearing ends it, in the same frame
 
+A contact is only eligible to open a tap if nothing else has been on the pad
+since it was last empty. Fingers do not leave together at the end of a
+two-finger scroll, so its tail — one finger remaining for a frame or two, then
+gone — is indistinguishable from a short stationary tap by duration and travel
+alone. Without that rule, scrolling and then moving the pointer starts a drag,
+which in text or a terminal shows up as a selection you never asked for.
+
 **The finger's own motion is never reimplemented.** macOS still moves the
 cursor, with its own acceleration; what the app adds is the drag semantics over
 the top — a `leftMouseDown` to begin, a `leftMouseDragged` echoing the cursor's
