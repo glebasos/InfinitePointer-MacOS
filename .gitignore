@@ -44,6 +44,9 @@ DerivedData/
 # The assembled app bundle — regenerate with `make bundle`.
 InfinitePointer.app/
 
+# Shareable builds — regenerate with `make dist`.
+dist/
+
 # Someone else's app, kept locally as the subject of a teardown (see the notes
 # on the drag release delay in README). Not ours to redistribute.
 No drag release delay.app/

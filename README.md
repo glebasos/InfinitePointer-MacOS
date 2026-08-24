@@ -140,7 +140,38 @@ open /Applications/InfinitePointer.app
 ```
 
 Other targets: `make bundle` (build without installing), `make run`,
-`make uninstall`, `make spike` (build the calibration tools), `make clean`.
+`make dist` (universal, shareable build — see below), `make uninstall`,
+`make spike` (build the calibration tools), `make clean`.
+
+### Sharing a build
+
+```
+make dist
+```
+
+Produces `dist/InfinitePointer.zip` — universal (arm64 + x86_64) and signed
+**ad-hoc**, not with the local certificate. That distinction is the whole point:
+the certificate from `setup-signing.sh` is trusted on this machine only, so
+anywhere else its chain fails to validate, and macOS reports the app as damaged
+and refuses to open it with no override offered. An ad-hoc signature is merely
+*unidentified*, which the recipient is allowed to override. Worse-looking,
+actually openable.
+
+The universal build uses two `--triple` builds and `lipo`, because
+`swift build --arch` needs full Xcode and this project deliberately does not.
+
+What the recipient has to do, once:
+
+1. Unzip, move to `/Applications`, try to open it — macOS will refuse.
+2. System Settings ▸ Privacy & Security ▸ scroll down ▸ **Open Anyway**.
+   (Equivalently, `xattr -dr com.apple.quarantine /Applications/InfinitePointer.app`.)
+3. Grant **Accessibility** when asked — nothing works without it.
+4. For Trackpad Dragging: turn **off** "Use trackpad for dragging" in
+   Accessibility ▸ Pointer Control ▸ Trackpad Options.
+
+The only way to remove step 1–2 is Developer ID signing plus notarization, which
+needs a paid Apple Developer account. Nothing about the app changes; Apple just
+vouches for the binary so Gatekeeper stops asking.
 
 ### Code signing — why it matters here
 

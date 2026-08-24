@@ -5,6 +5,9 @@ APP      := InfinitePointer
 BUNDLE   := $(APP).app
 BUILDDIR := .build/release
 DEST     := /Applications
+DISTDIR  := dist
+ARM_BIN  := .build/arm64-apple-macosx/release/$(APP)
+X86_BIN  := .build/x86_64-apple-macosx/release/$(APP)
 # Signing identity. Defaults to the self-signed certificate created by
 # ./setup-signing.sh if it exists, falling back to ad-hoc.
 #
@@ -15,7 +18,7 @@ DEST     := /Applications
 CERT_CN  := InfinitePointer Code Signing
 SIGN_ID  ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep -qF "$(CERT_CN)" && echo "$(CERT_CN)" || echo "-")
 
-.PHONY: all build bundle sign install uninstall run clean spike
+.PHONY: all build bundle sign install uninstall run clean spike dist
 
 all: bundle
 
@@ -51,6 +54,31 @@ run: bundle
 	-pkill -x $(APP)
 	open $(BUNDLE)
 
+# A build to hand to somebody else.
+#
+# Signed ad-hoc rather than with the local certificate, which matters: that
+# certificate is trusted on this machine only, so anywhere else its chain fails
+# to validate and macOS reports the app as damaged with no way to open it at
+# all. An ad-hoc signature is merely *unidentified*, which the recipient can
+# allow in System Settings. Worse-looking, actually openable.
+#
+# Universal, because `swift build --arch` needs full Xcode but two --triple
+# builds and lipo do not.
+dist:
+	swift build -c release --triple arm64-apple-macosx13.0
+	swift build -c release --triple x86_64-apple-macosx13.0
+	rm -rf $(BUNDLE) $(DISTDIR)
+	mkdir -p $(BUNDLE)/Contents/MacOS $(BUNDLE)/Contents/Resources $(DISTDIR)
+	lipo -create -output $(BUNDLE)/Contents/MacOS/$(APP) $(ARM_BIN) $(X86_BIN)
+	cp Resources/Info.plist $(BUNDLE)/Contents/Info.plist
+	printf 'APPL????' > $(BUNDLE)/Contents/PkgInfo
+	codesign --force --sign - --options runtime $(BUNDLE)
+	ditto -c -k --keepParent $(BUNDLE) $(DISTDIR)/$(APP).zip
+	@echo
+	@lipo -info $(BUNDLE)/Contents/MacOS/$(APP)
+	@codesign -dv $(BUNDLE) 2>&1 | grep -E 'Signature|Format'
+	@echo "ready to send: $(DISTDIR)/$(APP).zip"
+
 spike:
 	swiftc -O spike/mtspike.swift  -o spike/mtspike
 	swiftc -O spike/mtcalib.swift  -o spike/mtcalib
@@ -59,4 +87,4 @@ spike:
 	swiftc -O spike/dragtrace.swift -o spike/dragtrace
 
 clean:
-	rm -rf .build $(BUNDLE) spike/mtspike spike/mtcalib spike/mtdims spike/taplist spike/dragtrace spike/*.log
+	rm -rf .build $(BUNDLE) $(DISTDIR) spike/mtspike spike/mtcalib spike/mtdims spike/taplist spike/dragtrace spike/*.log
