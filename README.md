@@ -69,16 +69,36 @@ contact stream that drives edge continuation is watched for tap → gap → hold
   you actually start moving
 - the pad clearing ends it, in the same frame
 
-**The pointer is never moved by the app.** macOS still moves the cursor from
-your finger, with its own acceleration; what the app adds is the drag semantics
-over the top — a `leftMouseDown` to begin, a `leftMouseDragged` echoing the
-cursor's position on every frame, and a `leftMouseUp` to finish. That echo is
-not optional: a synthetic press leaves the button logically down but does *not*
-make the window server treat trackpad motion as dragging, so without it a window
+**The finger's own motion is never reimplemented.** macOS still moves the
+cursor, with its own acceleration; what the app adds is the drag semantics over
+the top — a `leftMouseDown` to begin, a `leftMouseDragged` echoing the cursor's
+position on every frame, and a `leftMouseUp` to finish. That echo is not
+optional: a synthetic press leaves the button logically down but does *not* make
+the window server treat trackpad motion as dragging, so without it a window
 being moved sits still and only redraws when you let go.
 
 There is no recogniser in the loop and no timer, so the next drag can begin as
 soon as your finger lands.
+
+## One writer, one event per frame
+
+The two features have to compose: edge continuation is at its most useful during
+a drag the app itself started. But both engines have an opinion about where the
+pointer should be on the same frame, and letting each post its own event does
+not merely duplicate work — it fights.
+
+A `CGEvent` carries a cursor position, so posting one *moves* the pointer. The
+cursor read back immediately afterwards has not caught up yet, so the second
+writer measures its delta against a stale position, computes the exact inverse
+of what the first writer just did, and drags the pointer back. Edge panning
+looked completely dead during an app-driven drag for precisely this reason.
+
+So neither engine posts. `EdgeDragEngine` contributes an offset with `panBy`,
+`TapDragEngine` contributes only the fact that a drag is live, and
+`TrackpadSource.afterFrame` fires once every observer has been through — at
+which point `PointerWriter.flushDrag()` sends a single event carrying both. The
+engines are order-independent as a result, which is one fewer thing to get wrong
+later.
 
 One subtlety worth knowing about, because it made the gesture unreliable until
 it was handled: with tap-to-click on, the opening tap posts a real
@@ -221,6 +241,10 @@ breaks something:
 - Not sandboxed, so it cannot ship on the Mac App Store. This is a personal tool.
 - Apps that read raw HID motion (some games) will ignore the synthetic events.
 - Left button only.
+- The pan offset and the finger's own motion are combined by adding them, which
+  assumes the pointer has settled where the previous frame put it. At 125 Hz it
+  has; under heavy load a frame's delta could be slightly off, and it
+  self-corrects on the next one.
 - Trackpad Dragging replaces one gesture, not all of them. Three-finger drag is
   not reimplemented — three fingers do not move the pointer on their own, so it
   would mean driving the cursor as well and matching Apple's acceleration curve

@@ -199,7 +199,9 @@ final class EdgeDragEngine {
         carryY = moveY - stepY
 
         if stepX != 0 || stepY != 0 {
-            writer.moveDrag(dx: stepX, dy: stepY)
+            // Contributed, not posted. The frame's single drag event is sent
+            // once every engine has had its say — see `PointerWriter`.
+            writer.panBy(dx: stepX, dy: stepY)
         }
     }
 

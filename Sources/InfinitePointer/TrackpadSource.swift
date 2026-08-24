@@ -23,6 +23,11 @@ final class TrackpadSource {
     private var observers: [(id: Int, body: Observer)] = []
     private var nextID = 0
 
+    /// Runs once per frame, after every observer has seen it. For work that has
+    /// to happen when all of them have had their say — posting the single drag
+    /// event they have jointly decided on. Set once, before starting.
+    var afterFrame: (() -> Void)?
+
     /// Physical width ÷ height of the pad. Only meaningful once started.
     var surfaceAspect: Double { bridge.surfaceAspect }
 
@@ -74,5 +79,6 @@ final class TrackpadSource {
         for observer in snapshot {
             observer.body(touches, timestamp)
         }
+        afterFrame?()
     }
 }

@@ -171,13 +171,10 @@ final class TapDragEngine {
             if count == 0 {
                 endDrag()
                 phase = .idle
-            } else {
-                // Every frame, because the system will not do it: the press left
-                // the button down but trackpad motion still arrives as plain
-                // movement, so without this the window being dragged does not
-                // redraw until the release.
-                writer.dragToCurrentLocation()
             }
+            // The motion itself is reported by the writer's per-frame flush,
+            // which also folds in whatever the edge engine asked for. Posting
+            // it here as well would fight that.
             return
         }
 

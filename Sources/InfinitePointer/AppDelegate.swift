@@ -18,6 +18,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         self.source = source
+        // One drag event per frame, after both engines have contributed to it.
+        source.afterFrame = { [writer] in writer.flushDrag() }
 
         let edgeDrag = EdgeDragEngine(settings: settings, source: source, writer: writer)
         let tapDrag = TapDragEngine(source: source, writer: writer)

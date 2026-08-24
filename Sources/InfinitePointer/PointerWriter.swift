@@ -1,9 +1,19 @@
 import Foundation
 import CoreGraphics
 
-/// Synthesises the pointer events the two engines need: the drag steps that
-/// keep an edge pan moving, and the early release that ends a drag on lift.
+/// The one place drag events are posted.
 ///
+/// Both engines have something to say about where the drag is — the tap-drag
+/// engine echoing the cursor so the drag tracks at all, the edge engine pushing
+/// it further than the finger can reach — and they say it about the same frame.
+/// Letting each post its own event does not merely duplicate work, it fights:
+/// a `CGEvent` carries a cursor position, and the cursor read back after a post
+/// has not caught up with it yet, so the second writer computes a delta that
+/// undoes the first and drags the pointer back where it started.
+///
+/// So neither of them posts. The edge engine contributes an offset, the
+/// tap-drag engine contributes nothing but the knowledge that a drag is live,
+/// and exactly one event goes out per frame carrying both.
 ///
 /// Uses `CGEvent` posting rather than `CGWarpMouseCursorPosition`: warping moves
 /// the cursor without telling the front app that a drag is in progress, so the
@@ -22,10 +32,15 @@ final class PointerWriter {
 
     private let source: CGEventSource?
 
-    /// Where the drag in progress was last reported to be. Shared by both
-    /// engines on purpose: whichever of them posts, the other can tell that the
-    /// position has already been delivered and skip a duplicate.
+    /// Where the drag in progress was last reported to be.
     private var lastDragPoint: CGPoint = .zero
+    /// Pan asked for by the edge engine since the last frame was flushed.
+    private var panX: Double = 0
+    private var panY: Double = 0
+    /// Whether this app is the one holding the button down. When it is, motion
+    /// has to be reported every frame; when the user is holding a real button,
+    /// the system already reports it and only the pan needs posting.
+    private var isDriving = false
 
     init() {
         source = CGEventSource(stateID: .hidSystemState)
@@ -77,68 +92,64 @@ final class PointerWriter {
         return result
     }
 
-    /// Offset the pointer by `dx`/`dy` points, keeping the current drag alive.
-    /// Returns true if the pointer actually moved.
-    @discardableResult
-    func moveDrag(dx: Double, dy: Double) -> Bool {
-        guard dx != 0 || dy != 0 else { return false }
+    /// Ask for the pointer to be pushed `dx`/`dy` points further this frame.
+    ///
+    /// Accumulated rather than posted, so that it can be combined with whatever
+    /// the finger itself did before a single event goes out.
+    func panBy(dx: Double, dy: Double) {
+        panX += dx
+        panY += dy
+    }
+
+    /// Post this frame's drag event, if there is anything to say. Called once
+    /// per frame after every engine has contributed.
+    ///
+    /// Two reasons there may be something to say. A drag this app started needs
+    /// its motion echoed, because a synthetic `leftMouseDown` leaves the button
+    /// logically down but does *not* make the window server treat trackpad
+    /// motion as dragging — without the echo a window being moved sits still
+    /// and only redraws on release. And a pan needs applying, which moves the
+    /// cursor somewhere the finger never went.
+    func flushDrag() {
+        let dx = panX
+        let dy = panY
+        panX = 0
+        panY = 0
+
+        let hasPan = dx != 0 || dy != 0
+        guard isDriving || hasPan else { return }
 
         let origin = location
-        let candidate = CGPoint(x: origin.x + dx, y: origin.y + dy)
-        let target = constrain(candidate, from: origin)
+        var target = CGPoint(x: origin.x + dx, y: origin.y + dy)
+        if hasPan { target = constrain(target, from: origin) }
 
-        let realDx = target.x - origin.x
-        let realDy = target.y - origin.y
-        // Pinned against a screen edge with nowhere to go: stop posting rather
-        // than spamming identical positions.
-        guard realDx != 0 || realDy != 0 else { return false }
+        // For a drag this app is driving, the delta is measured from what was
+        // last reported, so it describes the whole movement including the part
+        // the finger did. For someone else's drag the system is already
+        // reporting the finger, and only the pan is ours to describe.
+        let base = isDriving ? lastDragPoint : origin
+        let moveX = target.x - base.x
+        let moveY = target.y - base.y
+        // Nothing moved, or pinned against a screen edge with nowhere to go:
+        // stay quiet rather than spamming identical positions.
+        guard moveX != 0 || moveY != 0 else { return }
 
         guard let event = CGEvent(mouseEventSource: source,
                                   mouseType: .leftMouseDragged,
                                   mouseCursorPosition: target,
-                                  mouseButton: .left) else { return false }
+                                  mouseButton: .left) else { return }
 
         // Apps that track relative motion (canvases, 3D viewports) read these
         // rather than the absolute position.
-        event.setIntegerValueField(.mouseEventDeltaX, value: Int64(realDx.rounded()))
-        event.setIntegerValueField(.mouseEventDeltaY, value: Int64(realDy.rounded()))
+        event.setIntegerValueField(.mouseEventDeltaX, value: Int64(moveX.rounded()))
+        event.setIntegerValueField(.mouseEventDeltaY, value: Int64(moveY.rounded()))
         event.setIntegerValueField(.eventSourceUserData, value: PointerWriter.signature)
         event.post(tap: .cghidEventTap)
         lastDragPoint = target
-        return true
     }
 
-    /// Report the pointer's current position as part of the drag in progress.
-    ///
-    /// Necessary because a synthetic `leftMouseDown` does not make the window
-    /// server treat trackpad motion as dragging — the press and the release
-    /// arrive and nothing in between, so a window being moved only redraws once
-    /// you let go. Echoing back the motion the system has already applied to the
-    /// cursor fixes that while keeping Apple's pointer acceleration, since the
-    /// cursor itself is still being moved by the system and never by this.
-    ///
-    /// Returns false when the pointer has not moved since the last report.
-    @discardableResult
-    func dragToCurrentLocation() -> Bool {
-        let point = location
-        let dx = point.x - lastDragPoint.x
-        let dy = point.y - lastDragPoint.y
-        guard dx != 0 || dy != 0 else { return false }
-
-        guard let event = CGEvent(mouseEventSource: source,
-                                  mouseType: .leftMouseDragged,
-                                  mouseCursorPosition: point,
-                                  mouseButton: .left) else { return false }
-        event.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx.rounded()))
-        event.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy.rounded()))
-        event.setIntegerValueField(.eventSourceUserData, value: PointerWriter.signature)
-        event.post(tap: .cghidEventTap)
-        lastDragPoint = point
-        return true
-    }
-
-    /// Begin a drag at the current pointer position. The motion that follows
-    /// has to be reported with `dragToCurrentLocation()`.
+    /// Begin a drag at the current pointer position. The motion that follows is
+    /// reported by `flushDrag()`, once per frame.
     @discardableResult
     func pressDrag() -> Bool {
         let point = location
@@ -153,6 +164,7 @@ final class PointerWriter {
         event.setIntegerValueField(.eventSourceUserData, value: PointerWriter.signature)
         event.post(tap: .cghidEventTap)
         lastDragPoint = point
+        isDriving = true
         return true
     }
 
@@ -163,6 +175,9 @@ final class PointerWriter {
     /// means the highlight jumps or collapses at the moment you let go.
     @discardableResult
     func releaseDrag() -> Bool {
+        isDriving = false
+        panX = 0
+        panY = 0
         guard let event = CGEvent(mouseEventSource: source,
                                   mouseType: .leftMouseUp,
                                   mouseCursorPosition: location,
