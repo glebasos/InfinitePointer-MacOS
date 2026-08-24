@@ -35,10 +35,8 @@ final class TapDragEngine {
         static let tapMaxDuration: Double = 0.30
         /// In normalized pad units — about 4 mm on a built-in trackpad.
         static let tapMaxTravel: Float = 0.03
-        /// Longest gap between the tap lifting and the hold landing. Roughly the
-        /// system double-click interval, so the gesture tolerates the same
-        /// rhythm the user already has in their hands.
-        static let tapGap: Double = 0.40
+        // The gap between the tap lifting and the hold landing is the one
+        // threshold the user can set — see `Settings.dragWindow`.
         /// How long the hold must last before it becomes a drag. Comfortably
         /// longer than the tap-to-click threshold, so a quick double-tap stays a
         /// double-click rather than turning into a zero-length drag.
@@ -69,7 +67,11 @@ final class TapDragEngine {
 
     private let source: TrackpadSource
     private let writer: PointerWriter
+    private let settings: Settings
     private var token: TrackpadSource.Token?
+
+    /// Cached from settings so the hot path never touches UserDefaults.
+    private var tapGap: Double = 0.25
 
     // MARK: Multitouch-thread state
 
@@ -94,9 +96,15 @@ final class TapDragEngine {
 
     var isRunning: Bool { token != nil }
 
-    init(source: TrackpadSource, writer: PointerWriter) {
+    init(settings: Settings, source: TrackpadSource, writer: PointerWriter) {
+        self.settings = settings
         self.source = source
         self.writer = writer
+        refreshSettings()
+    }
+
+    func refreshSettings() {
+        tapGap = settings.dragWindow
     }
 
     // MARK: Control
@@ -211,7 +219,7 @@ final class TapDragEngine {
             // Frames stop entirely while the pad is clear, so the gap can only
             // be judged when the next contact actually arrives.
             if count == 1 {
-                if timestamp - armedAt <= K.tapGap {
+                if timestamp - armedAt <= tapGap {
                     enter(.hold, at: timestamp, x: x, y: y)
                 } else {
                     enter(.touch, at: timestamp, x: x, y: y)

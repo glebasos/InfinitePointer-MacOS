@@ -62,7 +62,8 @@ System Settings ▸ Accessibility ▸ Pointer Control ▸ Trackpad Options, the 
 contact stream that drives edge continuation is watched for tap → gap → hold:
 
 - a contact under 0.30 s that travels less than 4% of the pad is the opening tap
-- a new contact within 0.40 s of that tap becoming the hold
+- a new contact within the **drag window** of that tap becoming the hold
+  (80–500 ms, 250 ms by default, set with the slider in the menu)
 - the hold becomes a drag once it has lasted 0.18 s **or** moved 1% of the pad,
   whichever comes first — long enough that a quick double-tap stays a
   double-click instead of turning into a zero-length drag, and immediate once
@@ -180,6 +181,7 @@ All in the menu bar dropdown:
 |---|---|
 | **Edge Drag Continuation** | The edge-pan half. Off means unsubscribed, not ignored |
 | **Trackpad Dragging** | Tap-then-hold dragging, done by the app. Shows which of the two is in charge |
+| **Drag window** | 80–500 ms slider, shown while the app is the one dragging. How long after a tap a new contact may still start a drag |
 | **Speed** | Slow 350 / Normal 600 / Fast 1100 / Extreme 1900 points per second at full edge penetration |
 | **Edge Sensitivity** | Width of the trigger band: Narrow 4% / Normal 6% / Wide 10% of the pad |
 | **Launch at Login** | Via `SMAppService`; requires the app to live in /Applications |
@@ -249,7 +251,11 @@ breaks something:
   not reimplemented — three fingers do not move the pointer on their own, so it
   would mean driving the cursor as well and matching Apple's acceleration curve
   by hand.
-- Its thresholds are a first fit, not a calibration. If drags start too eagerly
-  or refuse to start, the four constants in `TapDragEngine.K` are where to look.
+- Only the drag window is adjustable. It is the threshold that decides whether
+  an ordinary click followed by moving the pointer becomes an accidental drag —
+  most noticeable in text and terminals, where a stray drag selects something —
+  so it is the one worth reaching for first. Shorten it if drags happen by
+  accident, lengthen it if the gesture stops answering. The rest of the
+  thresholds are still constants in `TapDragEngine.K`.
 - macOS is not told that dragging has been switched off on its behalf; that is
   the user's own setting, deliberately. The app only reads it.

@@ -57,6 +57,7 @@ final class Settings {
         static let speed = "speed"
         static let edge = "edgeSensitivity"
         static let dragging = "handlesDragging"
+        static let dragWindow = "dragWindow"
     }
 
     private let defaults = UserDefaults.standard
@@ -67,6 +68,7 @@ final class Settings {
             Key.speed: Speed.normal.rawValue,
             Key.edge: EdgeSensitivity.normal.rawValue,
             Key.dragging: true,
+            Key.dragWindow: 0.25,
         ])
     }
 
@@ -74,6 +76,27 @@ final class Settings {
     var isEnabled: Bool {
         get { defaults.bool(forKey: Key.enabled) }
         set { defaults.set(newValue, forKey: Key.enabled) }
+    }
+
+    /// How long after a tap a fresh contact may still turn into a drag.
+    ///
+    /// The one number worth exposing. Too generous and an ordinary click
+    /// followed by moving the pointer becomes an accidental drag — which is
+    /// most obvious in text and terminals, where a stray drag selects
+    /// something. Too tight and the gesture stops answering.
+    ///
+    /// Clamped on the way in and out, so a hand-edited defaults value cannot
+    /// leave the gesture impossible to perform or impossible to avoid.
+    var dragWindow: Double {
+        get { Settings.clampDragWindow(defaults.double(forKey: Key.dragWindow)) }
+        set { defaults.set(Settings.clampDragWindow(newValue), forKey: Key.dragWindow) }
+    }
+
+    static let dragWindowRange: ClosedRange<Double> = 0.08...0.50
+
+    private static func clampDragWindow(_ value: Double) -> Double {
+        guard value > 0 else { return 0.25 }
+        return min(max(value, dragWindowRange.lowerBound), dragWindowRange.upperBound)
     }
 
     /// Recognise the drag gesture in the app rather than letting macOS do it.

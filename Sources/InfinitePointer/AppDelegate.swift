@@ -22,7 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         source.afterFrame = { [writer] in writer.flushDrag() }
 
         let edgeDrag = EdgeDragEngine(settings: settings, source: source, writer: writer)
-        let tapDrag = TapDragEngine(source: source, writer: writer)
+        let tapDrag = TapDragEngine(settings: settings, source: source, writer: writer)
         self.edgeDrag = edgeDrag
         self.tapDrag = tapDrag
 
@@ -34,6 +34,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         statusItem.onSettingsChanged = { [weak self] in
             self?.edgeDrag?.refreshSettings()
+            self?.tapDrag?.refreshSettings()
         }
         statusItem.onMenuWillOpen = { [weak self] in
             self?.tapDrag?.refresh()

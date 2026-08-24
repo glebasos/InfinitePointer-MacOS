@@ -7,6 +7,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private let statusItem: NSStatusItem
     private let settings: Settings
+    /// Live readout beside the slider. Rebuilt with the menu each time it opens.
+    private weak var dragWindowValue: NSTextField?
 
     var onToggleEdgeDrag: ((Bool) -> Void)?
     var onToggleDragging: ((Bool) -> Void)?
@@ -84,6 +86,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                                      action: #selector(openDraggingSettings), keyEquivalent: "")
                 fix.target = self
                 menu.addItem(fix)
+            } else {
+                menu.addItem(dragWindowItem())
             }
         }
 
@@ -132,6 +136,53 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
         parent.submenu = sub
         return parent
+    }
+
+    /// A slider rather than another submenu of fixed steps: this is the one
+    /// setting where the right value is whatever suits the user's hands, and
+    /// finding it means nudging and trying, not picking from a list.
+    private func dragWindowItem() -> NSMenuItem {
+        let width: CGFloat = 236
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 46))
+
+        let title = NSTextField(labelWithString: "Drag window")
+        title.font = .menuFont(ofSize: 13)
+        title.frame = NSRect(x: 21, y: 25, width: 120, height: 16)
+        container.addSubview(title)
+
+        let value = NSTextField(labelWithString: "")
+        value.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        value.textColor = .secondaryLabelColor
+        value.alignment = .right
+        value.frame = NSRect(x: width - 90, y: 26, width: 70, height: 14)
+        container.addSubview(value)
+        dragWindowValue = value
+
+        let slider = NSSlider(value: settings.dragWindow * 1000,
+                              minValue: Settings.dragWindowRange.lowerBound * 1000,
+                              maxValue: Settings.dragWindowRange.upperBound * 1000,
+                              target: self,
+                              action: #selector(dragWindowChanged(_:)))
+        slider.isContinuous = true
+        slider.controlSize = .small
+        slider.frame = NSRect(x: 20, y: 4, width: width - 40, height: 18)
+        container.addSubview(slider)
+
+        refreshDragWindowValue()
+
+        let item = NSMenuItem()
+        item.view = container
+        return item
+    }
+
+    @objc private func dragWindowChanged(_ sender: NSSlider) {
+        settings.dragWindow = sender.doubleValue / 1000
+        refreshDragWindowValue()
+        onSettingsChanged?()
+    }
+
+    private func refreshDragWindowValue() {
+        dragWindowValue?.stringValue = "\(Int((settings.dragWindow * 1000).rounded())) ms"
     }
 
     private func quitItem() -> NSMenuItem {
