@@ -44,9 +44,16 @@ DerivedData/
 # The assembled app bundle — regenerate with `make bundle`.
 InfinitePointer.app/
 
+# Someone else's app, kept locally as the subject of a teardown (see the notes
+# on the drag release delay in README). Not ours to redistribute.
+No drag release delay.app/
+
 # Compiled spike tools (sources are tracked, binaries are not).
 spike/mtspike
 spike/mtcalib
+spike/mtdims
+spike/taplist
+spike/dragtrace
 
 # ---------------------------------------------------------------------------
 # Run artifacts

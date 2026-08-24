@@ -8,8 +8,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let settings: Settings
 
-    var onToggleEnabled: ((Bool) -> Void)?
+    var onToggleEdgeDrag: ((Bool) -> Void)?
+    var onToggleDragging: ((Bool) -> Void)?
     var onSettingsChanged: (() -> Void)?
+    /// Opening the menu is the one moment the user is definitely looking, so it
+    /// is also when anything that may have been refused earlier — the event
+    /// tap, the drag style — is worth re-checking.
+    var onMenuWillOpen: (() -> Void)?
 
     /// Set when the multitouch framework could not be loaded, so the menu can
     /// say so plainly instead of the app looking broken.
@@ -37,6 +42,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     // MARK: Menu construction
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        onMenuWillOpen?()
         menu.removeAllItems()
 
         if let reason = unsupportedReason {
@@ -48,10 +54,38 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             return
         }
 
-        let toggle = NSMenuItem(title: "Enabled", action: #selector(toggleEnabled), keyEquivalent: "")
-        toggle.target = self
-        toggle.state = settings.isEnabled ? .on : .off
-        menu.addItem(toggle)
+        let edge = NSMenuItem(title: "Edge Drag Continuation",
+                              action: #selector(toggleEdgeDrag), keyEquivalent: "")
+        edge.target = self
+        edge.state = settings.isEnabled ? .on : .off
+        menu.addItem(edge)
+
+        let dragging = NSMenuItem(title: "Trackpad Dragging",
+                                  action: #selector(toggleDragging), keyEquivalent: "")
+        dragging.target = self
+        dragging.state = settings.handlesDragging ? .on : .off
+        menu.addItem(dragging)
+
+        // This one only works while macOS's own dragging is off, and that is
+        // configured elsewhere — so say plainly which of the two is in charge
+        // rather than leaving a switched-on feature looking broken.
+        if settings.handlesDragging {
+            let style = DragStyle.current()
+            let status = NSMenuItem(
+                title: style == .unused
+                    ? "Active — tap, then hold to drag"
+                    : "⚠︎  Standing down — macOS is set to \(style.title)",
+                action: nil, keyEquivalent: "")
+            status.isEnabled = false
+            menu.addItem(status)
+
+            if style != .unused {
+                let fix = NSMenuItem(title: "Open Trackpad Options…",
+                                     action: #selector(openDraggingSettings), keyEquivalent: "")
+                fix.target = self
+                menu.addItem(fix)
+            }
+        }
 
         // Accessibility is what lets the app move the pointer. Without it the
         // app runs but silently does nothing, so surface it prominently.
@@ -108,10 +142,16 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     // MARK: Actions
 
-    @objc private func toggleEnabled() {
+    @objc private func toggleEdgeDrag() {
         settings.isEnabled.toggle()
         refreshIcon()
-        onToggleEnabled?(settings.isEnabled)
+        onToggleEdgeDrag?(settings.isEnabled)
+    }
+
+    @objc private func toggleDragging() {
+        settings.handlesDragging.toggle()
+        refreshIcon()
+        onToggleDragging?(settings.handlesDragging)
     }
 
     @objc private func selectSpeed(_ sender: NSMenuItem) {
@@ -134,6 +174,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// Accessibility ▸ Pointer Control, where "Use trackpad for dragging" lives.
+    @objc private func openDraggingSettings() {
+        let url = URL(string: "x-apple.systempreferences:com.apple.preference.universalaccess?Seeing_Pointer")!
+        NSWorkspace.shared.open(url)
+    }
+
     @objc private func openAccessibilitySettings() {
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!
         NSWorkspace.shared.open(url)
@@ -144,6 +190,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     private func refreshIcon() {
-        statusItem.button?.appearsDisabled = !settings.isEnabled
+        let anythingOn = settings.isEnabled || settings.handlesDragging
+        statusItem.button?.appearsDisabled = !anythingOn
     }
 }

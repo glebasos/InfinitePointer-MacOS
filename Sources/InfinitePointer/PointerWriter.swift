@@ -1,7 +1,9 @@
 import Foundation
 import CoreGraphics
 
-/// Moves the pointer by synthesising drag events.
+/// Synthesises the pointer events the two engines need: the drag steps that
+/// keep an edge pan moving, and the early release that ends a drag on lift.
+///
 ///
 /// Uses `CGEvent` posting rather than `CGWarpMouseCursorPosition`: warping moves
 /// the cursor without telling the front app that a drag is in progress, so the
@@ -13,7 +15,17 @@ import CoreGraphics
 /// AppKit coordinate flipping is needed.
 final class PointerWriter {
 
+    /// Stamped into every event this app posts. Nothing in the app reads it
+    /// back — it is there so an event trace can tell this app's drags apart
+    /// from the system's own (see `spike/dragtrace.swift`).
+    private static let signature: Int64 = 0x494E_5030_5452_0001
+
     private let source: CGEventSource?
+
+    /// Where the drag in progress was last reported to be. Shared by both
+    /// engines on purpose: whichever of them posts, the other can tell that the
+    /// position has already been delivered and skip a duplicate.
+    private var lastDragPoint: CGPoint = .zero
 
     init() {
         source = CGEventSource(stateID: .hidSystemState)
@@ -90,6 +102,76 @@ final class PointerWriter {
         // rather than the absolute position.
         event.setIntegerValueField(.mouseEventDeltaX, value: Int64(realDx.rounded()))
         event.setIntegerValueField(.mouseEventDeltaY, value: Int64(realDy.rounded()))
+        event.setIntegerValueField(.eventSourceUserData, value: PointerWriter.signature)
+        event.post(tap: .cghidEventTap)
+        lastDragPoint = target
+        return true
+    }
+
+    /// Report the pointer's current position as part of the drag in progress.
+    ///
+    /// Necessary because a synthetic `leftMouseDown` does not make the window
+    /// server treat trackpad motion as dragging — the press and the release
+    /// arrive and nothing in between, so a window being moved only redraws once
+    /// you let go. Echoing back the motion the system has already applied to the
+    /// cursor fixes that while keeping Apple's pointer acceleration, since the
+    /// cursor itself is still being moved by the system and never by this.
+    ///
+    /// Returns false when the pointer has not moved since the last report.
+    @discardableResult
+    func dragToCurrentLocation() -> Bool {
+        let point = location
+        let dx = point.x - lastDragPoint.x
+        let dy = point.y - lastDragPoint.y
+        guard dx != 0 || dy != 0 else { return false }
+
+        guard let event = CGEvent(mouseEventSource: source,
+                                  mouseType: .leftMouseDragged,
+                                  mouseCursorPosition: point,
+                                  mouseButton: .left) else { return false }
+        event.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx.rounded()))
+        event.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy.rounded()))
+        event.setIntegerValueField(.eventSourceUserData, value: PointerWriter.signature)
+        event.post(tap: .cghidEventTap)
+        lastDragPoint = point
+        return true
+    }
+
+    /// Begin a drag at the current pointer position. The motion that follows
+    /// has to be reported with `dragToCurrentLocation()`.
+    @discardableResult
+    func pressDrag() -> Bool {
+        let point = location
+        guard let event = CGEvent(mouseEventSource: source,
+                                  mouseType: .leftMouseDown,
+                                  mouseCursorPosition: point,
+                                  mouseButton: .left) else { return false }
+
+        // A plain single press. Left at 2 this would read as a double-click and
+        // a text drag would select by word.
+        event.setIntegerValueField(.mouseEventClickState, value: 1)
+        event.setIntegerValueField(.eventSourceUserData, value: PointerWriter.signature)
+        event.post(tap: .cghidEventTap)
+        lastDragPoint = point
+        return true
+    }
+
+    /// End the drag in progress, right where the pointer already is.
+    ///
+    /// Position matters more than it looks: a release posted anywhere else
+    /// would land as a drag to that point first, which for a text selection
+    /// means the highlight jumps or collapses at the moment you let go.
+    @discardableResult
+    func releaseDrag() -> Bool {
+        guard let event = CGEvent(mouseEventSource: source,
+                                  mouseType: .leftMouseUp,
+                                  mouseCursorPosition: location,
+                                  mouseButton: .left) else { return false }
+
+        // A release that claims to be part of a multi-click sequence can be
+        // read as the end of a double-click; this is a plain single release.
+        event.setIntegerValueField(.mouseEventClickState, value: 1)
+        event.setIntegerValueField(.eventSourceUserData, value: PointerWriter.signature)
         event.post(tap: .cghidEventTap)
         return true
     }

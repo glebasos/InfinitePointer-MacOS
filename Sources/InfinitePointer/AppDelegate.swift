@@ -4,24 +4,37 @@ import ApplicationServices
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let settings = Settings()
+    private let writer = PointerWriter()
     private var statusItem: StatusItemController!
-    private var engine: EdgeDragEngine?
+    private var source: TrackpadSource?
+    private var edgeDrag: EdgeDragEngine?
+    private var tapDrag: TapDragEngine?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = StatusItemController(settings: settings)
 
-        engine = EdgeDragEngine(settings: settings)
-        if engine == nil {
+        guard let source = TrackpadSource() else {
             statusItem.unsupportedReason = "Unsupported on this macOS version"
             return
         }
+        self.source = source
 
-        statusItem.onToggleEnabled = { [weak self] enabled in
-            guard let self, let engine = self.engine else { return }
-            enabled ? engine.start() : engine.stop()
+        let edgeDrag = EdgeDragEngine(settings: settings, source: source, writer: writer)
+        let tapDrag = TapDragEngine(source: source, writer: writer)
+        self.edgeDrag = edgeDrag
+        self.tapDrag = tapDrag
+
+        statusItem.onToggleEdgeDrag = { enabled in
+            enabled ? edgeDrag.start() : edgeDrag.stop()
+        }
+        statusItem.onToggleDragging = { enabled in
+            enabled ? tapDrag.start() : tapDrag.stop()
         }
         statusItem.onSettingsChanged = { [weak self] in
-            self?.engine?.refreshSettings()
+            self?.edgeDrag?.refreshSettings()
+        }
+        statusItem.onMenuWillOpen = { [weak self] in
+            self?.tapDrag?.refresh()
         }
 
         // Multitouch callbacks stop firing after sleep and when a trackpad is
@@ -36,24 +49,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         requestAccessibilityIfNeeded()
 
-        if settings.isEnabled {
-            engine?.start()
-        }
+        if settings.isEnabled { edgeDrag.start() }
+        if settings.handlesDragging { tapDrag.start() }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        engine?.stop()
+        edgeDrag?.stop()
+        tapDrag?.stop()
     }
 
     @objc private func handleWake() {
         // Give the trackpad driver a moment to come back before re-enumerating.
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.engine?.restartDevices()
+            self?.source?.restart()
+            self?.edgeDrag?.refreshDevice()
+            self?.tapDrag?.refresh()
         }
     }
 
-    /// Posting events to the HID tap requires Accessibility. Without it the app
-    /// reads the trackpad fine but the pointer never moves.
+    /// Both features need Accessibility to post events at all: one to move the
+    /// pointer, the other to press and release the button. Without it the app
+    /// reads the trackpad fine and nothing else happens.
     ///
     /// Deliberately never blocks on a modal: an app that greets you with a
     /// dialog on every launch is worse than one that waits quietly. The system

@@ -38,6 +38,7 @@ final class MultitouchBridge {
     private typealias FnStart       = @convention(c) (MTDeviceRef, Int32) -> Int32
     private typealias FnStop        = @convention(c) (MTDeviceRef) -> Int32
     private typealias FnBool        = @convention(c) (MTDeviceRef) -> Bool
+    private typealias FnDimensions  = @convention(c) (MTDeviceRef, UnsafeMutablePointer<Int32>, UnsafeMutablePointer<Int32>) -> Int32
 
     // MARK: MTTouch layout (C rules, stride 96 bytes)
 
@@ -61,11 +62,24 @@ final class MultitouchBridge {
     private let deviceStart: FnStart
     private let deviceStop: FnStop?
     private let isBuiltIn: FnBool?
+    private let surfaceDimensions: FnDimensions?
 
     private var devices: [MTDeviceRef] = []
     private(set) var isRunning = false
 
-    /// Called on the multitouch thread (~125 Hz while any finger is in contact).
+    /// Physical width ÷ height of the trackpad surface. Contact positions are
+    /// normalized to 0…1 on *both* axes, so without this there is no way to
+    /// tell how slanted a diagonal finger movement really was: on a pad half as
+    /// tall as it is wide, a physical 45° drag reads as 63°.
+    private(set) var surfaceAspect: Double = MultitouchBridge.defaultSurfaceAspect
+
+    /// Used when the framework declines to report a size. Every Apple trackpad
+    /// is a landscape rectangle in roughly this proportion — a built-in Apple
+    /// Silicon pad measures 142.7 × 85.1 mm, or 1.68.
+    static let defaultSurfaceAspect: Double = 1.6
+
+    /// Called on the multitouch thread (~125 Hz while any finger is in
+    /// contact, plus a final empty frame once the last one lifts).
     /// Must be fast and must not block.
     static var frameHandler: (([Touch], Double) -> Void)?
 
@@ -91,26 +105,32 @@ final class MultitouchBridge {
         unregister    = required("MTUnregisterContactFrameCallback", FnUnregister.self)
         deviceStop    = required("MTDeviceStop", FnStop.self)
         isBuiltIn     = required("MTDeviceIsBuiltIn", FnBool.self)
+        surfaceDimensions = required("MTDeviceGetSensorSurfaceDimensions", FnDimensions.self)
     }
 
     /// The C trampoline. Cannot capture context, so it routes through the static
     /// `frameHandler`.
     private static let trampoline: FnCallback = { _, data, count, timestamp, _ in
-        guard let handler = MultitouchBridge.frameHandler, let data, count > 0 else { return 0 }
+        guard let handler = MultitouchBridge.frameHandler else { return 0 }
 
+        // An empty frame is not noise to be filtered out — it is the report
+        // that the pad is now clear, which is what ends a drag. The contact
+        // pointer may be null when the count is zero, so both are checked.
         var touches: [Touch] = []
-        touches.reserveCapacity(Int(count))
-        for i in 0..<Int(count) {
-            let p = data.advanced(by: i * MultitouchBridge.touchStride)
-            touches.append(Touch(
-                identifier: p.load(fromByteOffset: Off.identifier, as: Int32.self),
-                state:      p.load(fromByteOffset: Off.state,      as: Int32.self),
-                x:          p.load(fromByteOffset: Off.posX,       as: Float.self),
-                y:          p.load(fromByteOffset: Off.posY,       as: Float.self),
-                vx:         p.load(fromByteOffset: Off.velX,       as: Float.self),
-                vy:         p.load(fromByteOffset: Off.velY,       as: Float.self),
-                size:       p.load(fromByteOffset: Off.size,       as: Float.self)
-            ))
+        if let data, count > 0 {
+            touches.reserveCapacity(Int(count))
+            for i in 0..<Int(count) {
+                let p = data.advanced(by: i * MultitouchBridge.touchStride)
+                touches.append(Touch(
+                    identifier: p.load(fromByteOffset: Off.identifier, as: Int32.self),
+                    state:      p.load(fromByteOffset: Off.state,      as: Int32.self),
+                    x:          p.load(fromByteOffset: Off.posX,       as: Float.self),
+                    y:          p.load(fromByteOffset: Off.posY,       as: Float.self),
+                    vx:         p.load(fromByteOffset: Off.velX,       as: Float.self),
+                    vy:         p.load(fromByteOffset: Off.velY,       as: Float.self),
+                    size:       p.load(fromByteOffset: Off.size,       as: Float.self)
+                ))
+            }
         }
         handler(touches, timestamp)
         return 0
@@ -143,6 +163,18 @@ final class MultitouchBridge {
             register(device, MultitouchBridge.trampoline)
             guard deviceStart(device, 0) == 0 else { continue }
             devices.append(device)
+        }
+
+        surfaceAspect = MultitouchBridge.defaultSurfaceAspect
+        if let surfaceDimensions, let device = devices.first {
+            // Reported in hundredths of a millimetre.
+            var width: Int32 = 0, height: Int32 = 0
+            if surfaceDimensions(device, &width, &height) == 0, width > 0, height > 0 {
+                let ratio = Double(width) / Double(height)
+                // Anything outside the range of a plausible landscape pad means
+                // the signature has drifted and the numbers are garbage.
+                if ratio > 1 && ratio < 3 { surfaceAspect = ratio }
+            }
         }
 
         isRunning = !devices.isEmpty

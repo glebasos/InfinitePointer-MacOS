@@ -1,31 +1,107 @@
 # InfinitePointer
 
-Windows-style edge-drag continuation for the macOS trackpad.
+Two fixes for dragging on the macOS trackpad.
 
-When you drag something and your finger runs out of trackpad, holding it against
-the edge keeps the pointer travelling in that direction — instead of the drag
-just stopping dead, which is what macOS does by default.
+**Edge drag continuation** — when you drag something and your finger runs out of
+trackpad, holding it against the edge keeps the pointer travelling in that
+direction, instead of the drag just stopping dead. Run into the edge at an angle
+and the pan continues at that angle, not squared off to the nearest axis.
+
+**Trackpad dragging, done by the app** — tap, then hold, and drag. Releasing
+ends the drag immediately and another one can start immediately, with none of
+the ~700 ms cooldown macOS imposes between gesture drags. Requires macOS's own
+dragging to be switched off; the app stands down automatically if it is on.
 
 Menu bar only. No Dock icon, no preferences window, no background polling.
 
-## How it works
+## How edge drag continuation works
 
 The private `MultitouchSupport` framework reports raw finger positions on the
 trackpad surface, normalized to 0…1. When a mouse button is held *and* a finger
 sits in the outer band of the pad, the app synthesises `leftMouseDragged` events
 to keep the pointer moving.
 
-The trackpad's own frame callback is the clock: it fires at ~125 Hz while a
-finger is in contact and goes completely silent otherwise. So there is no timer,
-no polling loop, and no event tap anywhere in the app.
+Direction comes from the gesture, not just from which edge was hit. Every
+contact's velocity is smoothed continuously as it moves, so at the moment a
+finger enters the edge band the app already knows the heading it arrived on, and
+pans along that instead of along the edge normal. The heading is captured on
+that first in-band frame and then held: a finger pressed against the rim has
+stopped moving, so anything measured later is twitch, not intent.
 
-Measured: **0.0% CPU idle, ~19 MB memory footprint, 164 KB binary.**
+Two guards keep it honest. A finger that crawled into the band below ~3 cm/s has
+no meaningful direction, so the plain edge normal is used. And the heading may
+only pull the pan up to 60° off that normal, since a reading taken nearly
+parallel to the rim says little about where the drag was going. Speed is still
+taken from how deep into the band the finger is, and is measured before aiming —
+going diagonal changes the direction of the pan, never its rate.
+
+The trackpad's own frame callback is the clock: it fires at ~125 Hz while a
+finger is in contact and goes completely silent otherwise. So there is no timer
+and no polling loop.
+
+## How trackpad dragging works
+
+The short version of a long measurement: **macOS will not start a second drag
+for ~600–750 ms after your fingers leave the pad**, and nothing an app can post
+changes that.
+
+The trace is in `spike/` and the app's own log. Identical tap-and-hold
+gestures — same tap duration, same gap, same hold — were accepted at 598 ms
+after a lift and silently ignored at 412 ms. Plain tap-to-click kept working
+throughout, so input was never blocked; only *drag recognition* was. The window
+is timed from the physical lift and is indifferent to the state of the mouse
+button, which is why the usual trick in this space — synthesising an early
+`leftMouseUp` so the button is free sooner — does not help at all. The cooldown
+belongs to the trackpad driver's gesture recogniser, upstream of every event API
+there is.
+
+So the app does not try to hurry that recogniser along. It replaces it.
+
+With **Use trackpad for dragging** switched off in
+System Settings ▸ Accessibility ▸ Pointer Control ▸ Trackpad Options, the same
+contact stream that drives edge continuation is watched for tap → gap → hold:
+
+- a contact under 0.30 s that travels less than 4% of the pad is the opening tap
+- a new contact within 0.40 s of that tap becoming the hold
+- the hold becomes a drag once it has lasted 0.18 s **or** moved 1% of the pad,
+  whichever comes first — long enough that a quick double-tap stays a
+  double-click instead of turning into a zero-length drag, and immediate once
+  you actually start moving
+- the pad clearing ends it, in the same frame
+
+**The pointer is never moved by the app.** macOS still moves the cursor from
+your finger, with its own acceleration; what the app adds is the drag semantics
+over the top — a `leftMouseDown` to begin, a `leftMouseDragged` echoing the
+cursor's position on every frame, and a `leftMouseUp` to finish. That echo is
+not optional: a synthetic press leaves the button logically down but does *not*
+make the window server treat trackpad motion as dragging, so without it a window
+being moved sits still and only redraws when you let go.
+
+There is no recogniser in the loop and no timer, so the next drag can begin as
+soon as your finger lands.
+
+One subtlety worth knowing about, because it made the gesture unreliable until
+it was handled: with tap-to-click on, the opening tap posts a real
+`leftMouseDown`/`leftMouseUp` pair about 19 ms apart. At 125 Hz that gets
+sampled often enough to matter, and a naive "don't interfere with a real click"
+check reads it as the user pressing the button and abandons the gesture the tap
+just started. So a foreign press only counts once it has lasted 50 ms.
+
+A drag you are holding with a real click is left completely alone, and so is
+everything else if macOS's dragging is switched back on: the app re-reads that
+preference whenever a touch sequence begins, at most once a second, and stands
+down. The menu says which of the two is in charge.
+
+Measured: **0.0% CPU idle, 11 MB memory footprint, 206 KB binary.**
 
 ## Requirements
 
 - macOS 13+ (developed and verified on macOS 26.6, Apple Silicon)
-- **Accessibility permission** — required to move the pointer. The app prompts on
-  first launch; the menu shows a warning until it is granted.
+- **Accessibility permission** — required to post events at all: to move the
+  pointer, and to press and release the button. The app prompts on first launch;
+  the menu shows a warning until it is granted.
+- For **Trackpad Dragging**: "Use trackpad for dragging" switched **off** in
+  System Settings ▸ Accessibility ▸ Pointer Control ▸ Trackpad Options.
 - Command Line Tools only; Xcode is not needed to build.
 
 ## Build and install
@@ -82,7 +158,8 @@ All in the menu bar dropdown:
 
 | | |
 |---|---|
-| **Enabled** | Fully stops the app — the multitouch callback is unregistered, not just ignored |
+| **Edge Drag Continuation** | The edge-pan half. Off means unsubscribed, not ignored |
+| **Trackpad Dragging** | Tap-then-hold dragging, done by the app. Shows which of the two is in charge |
 | **Speed** | Slow 350 / Normal 600 / Fast 1100 / Extreme 1900 points per second at full edge penetration |
 | **Edge Sensitivity** | Width of the trigger band: Narrow 4% / Normal 6% / Wide 10% of the pad |
 | **Launch at Login** | Via `SMAppService`; requires the app to live in /Applications |
@@ -97,6 +174,18 @@ Constants live in `EdgeDragEngine.K`, and were derived from real measurements
 - `dwellSeconds = 0.060` — a finger must sit in the band this long before
   panning starts, otherwise every fast flick ending near the rim causes a lurch.
 - `responseCurve = 1.6` — gentle just inside the band, full speed at the rim.
+- `headingTau = 0.045` — velocity smoother time constant, so the remembered
+  direction reflects roughly the last few centimetres of travel.
+- `minHeadingSpeed = 0.20` pad widths/second (~3 cm/s) — below this the
+  direction reading is noise.
+- `maxHeadingAngle = 60°` — furthest the heading may pull the pan off the edge
+  normal.
+
+Pad coordinates are normalized to 0…1 on both axes, but the surface is not
+square (`MTDeviceGetSensorSurfaceDimensions` reports 142.7 × 85.1 mm here), so
+raw normalized velocity exaggerates every slope — a physical 45° drag reads as
+63°. The engine divides the aspect ratio back out before using the heading, and
+falls back to 1.6 if the framework won't report a size.
 
 ## spike/
 
@@ -107,6 +196,22 @@ breaks something:
   `MTTouch`, to re-verify the struct layout.
 - `mtcalib.swift` — rolling summary of coordinate ranges, drag detection and
   contact sizes. Run it, use the trackpad, `pkill -x mtcalib`.
+- `mtdims.swift` — prints the physical surface and sensor-grid dimensions of
+  every attached trackpad. No interaction needed; run it to check the aspect
+  ratio the diagonal logic depends on.
+- `taplist.swift` — lists every event tap on the system. Kept from the earlier
+  approach: useful for confirming the app installs no tap at all, and for
+  finding out which other process is intercepting input when something feels
+  wrong.
+- `dragtrace.swift` — finger transitions and left-button events on one clock.
+  This is what measured the cooldown. Its event half needs **Input Monitoring**,
+  not just Accessibility — a listen-only tap is created successfully without it
+  and then silently receives nothing, which reads exactly like "no events
+  happened". The app's own trace has no such problem:
+
+  ```
+  /usr/bin/log stream --predicate 'subsystem == "com.gleb.infinitepointer"' --level debug --style compact
+  ```
 
 ## Known limitations
 
@@ -116,3 +221,11 @@ breaks something:
 - Not sandboxed, so it cannot ship on the Mac App Store. This is a personal tool.
 - Apps that read raw HID motion (some games) will ignore the synthetic events.
 - Left button only.
+- Trackpad Dragging replaces one gesture, not all of them. Three-finger drag is
+  not reimplemented — three fingers do not move the pointer on their own, so it
+  would mean driving the cursor as well and matching Apple's acceleration curve
+  by hand.
+- Its thresholds are a first fit, not a calibration. If drags start too eagerly
+  or refuse to start, the four constants in `TapDragEngine.K` are where to look.
+- macOS is not told that dragging has been switched off on its behalf; that is
+  the user's own setting, deliberately. The app only reads it.

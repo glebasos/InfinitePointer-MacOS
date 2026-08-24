@@ -51,9 +51,12 @@ final class Settings {
     }
 
     private enum Key {
+        /// Named before there was a second feature; still the edge-drag switch,
+        /// and kept under the old key so existing installs stay as they were.
         static let enabled = "enabled"
         static let speed = "speed"
         static let edge = "edgeSensitivity"
+        static let dragging = "handlesDragging"
     }
 
     private let defaults = UserDefaults.standard
@@ -63,12 +66,21 @@ final class Settings {
             Key.enabled: true,
             Key.speed: Speed.normal.rawValue,
             Key.edge: EdgeSensitivity.normal.rawValue,
+            Key.dragging: true,
         ])
     }
 
+    /// Edge-drag continuation.
     var isEnabled: Bool {
         get { defaults.bool(forKey: Key.enabled) }
         set { defaults.set(newValue, forKey: Key.enabled) }
+    }
+
+    /// Recognise the drag gesture in the app rather than letting macOS do it.
+    /// Only has an effect while the system's own dragging is switched off.
+    var handlesDragging: Bool {
+        get { defaults.bool(forKey: Key.dragging) }
+        set { defaults.set(newValue, forKey: Key.dragging) }
     }
 
     var speed: Speed {

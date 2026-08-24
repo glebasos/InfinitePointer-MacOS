@@ -54,6 +54,9 @@ run: bundle
 spike:
 	swiftc -O spike/mtspike.swift  -o spike/mtspike
 	swiftc -O spike/mtcalib.swift  -o spike/mtcalib
+	swiftc -O spike/mtdims.swift   -o spike/mtdims
+	swiftc -O spike/taplist.swift  -o spike/taplist
+	swiftc -O spike/dragtrace.swift -o spike/dragtrace
 
 clean:
-	rm -rf .build $(BUNDLE) spike/mtspike spike/mtcalib spike/*.log
+	rm -rf .build $(BUNDLE) spike/mtspike spike/mtcalib spike/mtdims spike/taplist spike/dragtrace spike/*.log
