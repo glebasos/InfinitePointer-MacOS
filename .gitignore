@@ -1,0 +1,70 @@
+# ---------------------------------------------------------------------------
+# Signing material — the important part
+# ---------------------------------------------------------------------------
+# setup-signing.sh generates a private key and certificate to sign the app.
+# It writes them to a temp dir and deletes them on exit, so they should never
+# land here — but a partial or interrupted run, or someone adapting the script,
+# could easily drop a private key in the project. These patterns make that
+# unable to become a commit.
+*.pem
+*.p12
+*.pfx
+*.key
+*.cer
+*.crt
+*.der
+*.keychain
+*.keychain-db
+*.mobileprovision
+*.provisionprofile
+
+# Generic secret holders
+.env
+.env.*
+!.env.example
+secrets/
+*.secret
+*_rsa
+*_rsa.pub
+*_ed25519
+*_ed25519.pub
+id_rsa*
+id_ed25519*
+
+# ---------------------------------------------------------------------------
+# Build output
+# ---------------------------------------------------------------------------
+.build/
+.swiftpm/
+Package.resolved
+DerivedData/
+*.o
+*.dSYM/
+
+# The assembled app bundle — regenerate with `make bundle`.
+InfinitePointer.app/
+
+# Compiled spike tools (sources are tracked, binaries are not).
+spike/mtspike
+spike/mtcalib
+
+# ---------------------------------------------------------------------------
+# Run artifacts
+# ---------------------------------------------------------------------------
+# Calibration captures. Not secret, but they are raw trackpad input traces —
+# no reason to publish where your fingers were, and they are regenerated in
+# seconds by re-running the spike tools.
+*.log
+spike/*.log
+
+# ---------------------------------------------------------------------------
+# macOS / editor noise
+# ---------------------------------------------------------------------------
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+*.swp
+*~
+.idea/
+.vscode/

@@ -1,0 +1,173 @@
+import Foundation
+
+/// A single finger contact on the trackpad surface.
+struct Touch {
+    let identifier: Int32
+    let state: Int32
+    /// 0…1, left → right.
+    let x: Float
+    /// 0…1, **bottom → top** (opposite of screen coordinates).
+    let y: Float
+    let vx: Float
+    let vy: Float
+    /// Contact area. A firm fingertip reads ~0.6–1.1; a grazing touch reads < 0.2.
+    let size: Float
+
+    /// State 4 == fully touching. Other states are make/break/hover transitions.
+    var isTouching: Bool { state == 4 }
+}
+
+/// Thin `dlopen` shim over the private MultitouchSupport framework.
+///
+/// Loaded dynamically rather than linked: the framework ships only inside the
+/// dyld shared cache (no on-disk binary), and dynamic loading lets the app
+/// degrade to a clear "unsupported" state instead of failing to launch if a
+/// future macOS drops these symbols.
+///
+/// Struct layout below was verified empirically against macOS 26.6 on Apple
+/// Silicon — see spike/mtspike.swift and the hex dump it produces.
+final class MultitouchBridge {
+
+    // MARK: C function types
+
+    private typealias MTDeviceRef   = UnsafeMutableRawPointer
+    private typealias FnCreateList  = @convention(c) () -> UnsafeMutableRawPointer?
+    private typealias FnCallback    = @convention(c) (MTDeviceRef?, UnsafeMutableRawPointer?, Int32, Double, Int32) -> Int32
+    private typealias FnRegister    = @convention(c) (MTDeviceRef, FnCallback) -> Void
+    private typealias FnUnregister  = @convention(c) (MTDeviceRef, FnCallback) -> Void
+    private typealias FnStart       = @convention(c) (MTDeviceRef, Int32) -> Int32
+    private typealias FnStop        = @convention(c) (MTDeviceRef) -> Int32
+    private typealias FnBool        = @convention(c) (MTDeviceRef) -> Bool
+
+    // MARK: MTTouch layout (C rules, stride 96 bytes)
+
+    private static let touchStride = 96
+    private enum Off {
+        static let identifier = 16
+        static let state      = 20
+        static let posX       = 32
+        static let posY       = 36
+        static let velX       = 40
+        static let velY       = 44
+        static let size       = 48
+    }
+
+    // MARK: Loaded symbols
+
+    private let handle: UnsafeMutableRawPointer
+    private let createList: FnCreateList
+    private let register: FnRegister
+    private let unregister: FnUnregister?
+    private let deviceStart: FnStart
+    private let deviceStop: FnStop?
+    private let isBuiltIn: FnBool?
+
+    private var devices: [MTDeviceRef] = []
+    private(set) var isRunning = false
+
+    /// Called on the multitouch thread (~125 Hz while any finger is in contact).
+    /// Must be fast and must not block.
+    static var frameHandler: (([Touch], Double) -> Void)?
+
+    // MARK: Lifecycle
+
+    init?() {
+        let path = "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport"
+        guard let h = dlopen(path, RTLD_LAZY) else { return nil }
+        handle = h
+
+        func required<T>(_ name: String, _ type: T.Type) -> T? {
+            guard let p = dlsym(h, name) else { return nil }
+            return unsafeBitCast(p, to: T.self)
+        }
+        guard let cl = required("MTDeviceCreateList", FnCreateList.self),
+              let rg = required("MTRegisterContactFrameCallback", FnRegister.self),
+              let st = required("MTDeviceStart", FnStart.self)
+        else { return nil }
+
+        createList    = cl
+        register      = rg
+        deviceStart   = st
+        unregister    = required("MTUnregisterContactFrameCallback", FnUnregister.self)
+        deviceStop    = required("MTDeviceStop", FnStop.self)
+        isBuiltIn     = required("MTDeviceIsBuiltIn", FnBool.self)
+    }
+
+    /// The C trampoline. Cannot capture context, so it routes through the static
+    /// `frameHandler`.
+    private static let trampoline: FnCallback = { _, data, count, timestamp, _ in
+        guard let handler = MultitouchBridge.frameHandler, let data, count > 0 else { return 0 }
+
+        var touches: [Touch] = []
+        touches.reserveCapacity(Int(count))
+        for i in 0..<Int(count) {
+            let p = data.advanced(by: i * MultitouchBridge.touchStride)
+            touches.append(Touch(
+                identifier: p.load(fromByteOffset: Off.identifier, as: Int32.self),
+                state:      p.load(fromByteOffset: Off.state,      as: Int32.self),
+                x:          p.load(fromByteOffset: Off.posX,       as: Float.self),
+                y:          p.load(fromByteOffset: Off.posY,       as: Float.self),
+                vx:         p.load(fromByteOffset: Off.velX,       as: Float.self),
+                vy:         p.load(fromByteOffset: Off.velY,       as: Float.self),
+                size:       p.load(fromByteOffset: Off.size,       as: Float.self)
+            ))
+        }
+        handler(touches, timestamp)
+        return 0
+    }
+
+    /// Enumerate trackpads and begin delivering frames. Idempotent.
+    @discardableResult
+    func start() -> Bool {
+        guard !isRunning else { return true }
+        guard let raw = createList() else { return false }
+        let list = unsafeBitCast(raw, to: CFArray.self)
+
+        var candidates: [MTDeviceRef] = []
+        for i in 0..<CFArrayGetCount(list) {
+            guard let ptr = CFArrayGetValueAtIndex(list, i) else { continue }
+            candidates.append(UnsafeMutableRawPointer(mutating: ptr))
+        }
+
+        // A Magic Mouse also enumerates as a multitouch device, and its surface
+        // edges are meaningless here (you lift and reposition a mouse). On a
+        // laptop the built-in trackpad is always the one we want, so if any
+        // built-in device exists, drive only those. On a desktop with just an
+        // external Magic Trackpad, fall back to everything available.
+        if let isBuiltIn {
+            let builtIns = candidates.filter { isBuiltIn($0) }
+            if !builtIns.isEmpty { candidates = builtIns }
+        }
+
+        for device in candidates {
+            register(device, MultitouchBridge.trampoline)
+            guard deviceStart(device, 0) == 0 else { continue }
+            devices.append(device)
+        }
+
+        isRunning = !devices.isEmpty
+        return isRunning
+    }
+
+    /// Tear down all devices. Safe to call repeatedly.
+    func stop() {
+        for device in devices {
+            unregister?(device, MultitouchBridge.trampoline)
+            _ = deviceStop?(device)
+            // Deliberately not calling MTDeviceRelease: the devices come from a
+            // list we do not own, and an over-release here would crash on the
+            // wake-from-sleep restart path. Leaking a handful of bytes per wake
+            // is the cheaper mistake.
+        }
+        devices.removeAll()
+        isRunning = false
+    }
+
+    /// Multitouch callbacks silently die across system sleep and when a trackpad
+    /// is attached or removed. Full teardown + re-enumeration is the only
+    /// reliable recovery.
+    func restart() {
+        stop()
+        _ = start()
+    }
+}
