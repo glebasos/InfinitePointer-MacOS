@@ -20,6 +20,11 @@ import CoreGraphics
 /// dragged window/selection would stay behind. Posting a `leftMouseDragged`
 /// does both.
 ///
+/// For a drag this app is driving, the finger's own motion is not posted at all
+/// — `MotionTap` retypes the system's report of it instead, which keeps the
+/// stream down to the one event per frame an app expects. Only the pan, which
+/// no system event describes, is still posted here.
+///
 /// All geometry here is in CoreGraphics global display space (top-left origin),
 /// which is what `CGDisplayBounds` and `CGEvent.location` already use — so no
 /// AppKit coordinate flipping is needed.
@@ -31,6 +36,7 @@ final class PointerWriter {
     private static let signature: Int64 = 0x494E_5030_5452_0001
 
     private let source: CGEventSource?
+    private let motionTap = MotionTap(signature: PointerWriter.signature)
 
     /// Where the drag in progress was last reported to be.
     private var lastDragPoint: CGPoint = .zero
@@ -41,6 +47,11 @@ final class PointerWriter {
     /// has to be reported every frame; when the user is holding a real button,
     /// the system already reports it and only the pan needs posting.
     private var isDriving = false
+    /// Whether `MotionTap` is turning the system's own motion into drag events
+    /// for this drag. When it is, there is nothing for this to echo. False if
+    /// the tap could not be created, and then the echo is what keeps the drag
+    /// tracking at all.
+    private var isRetyping = false
 
     init() {
         source = CGEventSource(stateID: .hidSystemState)
@@ -104,12 +115,13 @@ final class PointerWriter {
     /// Post this frame's drag event, if there is anything to say. Called once
     /// per frame after every engine has contributed.
     ///
-    /// Two reasons there may be something to say. A drag this app started needs
-    /// its motion echoed, because a synthetic `leftMouseDown` leaves the button
-    /// logically down but does *not* make the window server treat trackpad
-    /// motion as dragging — without the echo a window being moved sits still
-    /// and only redraws on release. And a pan needs applying, which moves the
-    /// cursor somewhere the finger never went.
+    /// Usually there is nothing. A pan always needs posting — it moves the
+    /// cursor somewhere the finger never went, so no system event describes it.
+    /// The finger's own motion needs posting only when `MotionTap` is not
+    /// available to retype the system's report of it: a synthetic
+    /// `leftMouseDown` leaves the button logically down but does *not* make the
+    /// window server call trackpad motion dragging, and with neither the tap
+    /// nor an echo a window being moved sits still and only redraws on release.
     func flushDrag() {
         let dx = panX
         let dy = panY
@@ -117,17 +129,19 @@ final class PointerWriter {
         panY = 0
 
         let hasPan = dx != 0 || dy != 0
-        guard isDriving || hasPan else { return }
+        let echoesFinger = isDriving && !isRetyping
+        guard echoesFinger || hasPan else { return }
 
         let origin = location
         var target = CGPoint(x: origin.x + dx, y: origin.y + dy)
         if hasPan { target = constrain(target, from: origin) }
 
-        // For a drag this app is driving, the delta is measured from what was
-        // last reported, so it describes the whole movement including the part
-        // the finger did. For someone else's drag the system is already
-        // reporting the finger, and only the pan is ours to describe.
-        let base = isDriving ? lastDragPoint : origin
+        // When echoing, the delta is measured from what was last reported, so
+        // it describes the whole movement including the part the finger did.
+        // Otherwise the finger is already being reported — by the system for
+        // someone else's drag, by the tap for one of ours — and only the pan
+        // is left to describe.
+        let base = echoesFinger ? lastDragPoint : origin
         let moveX = target.x - base.x
         let moveY = target.y - base.y
         // Nothing moved, or pinned against a screen edge with nowhere to go:
@@ -165,6 +179,9 @@ final class PointerWriter {
         event.post(tap: .cghidEventTap)
         lastDragPoint = point
         isDriving = true
+        // Ask the tap to take over reporting the finger. If it cannot, the
+        // echo in `flushDrag()` covers for it.
+        isRetyping = motionTap.beginRetyping()
         return true
     }
 
@@ -178,6 +195,12 @@ final class PointerWriter {
         isDriving = false
         panX = 0
         panY = 0
+        // Before the release goes out, so that no motion still in flight can
+        // land as a drag on the far side of it.
+        if isRetyping {
+            motionTap.endRetyping()
+            isRetyping = false
+        }
         guard let event = CGEvent(mouseEventSource: source,
                                   mouseType: .leftMouseUp,
                                   mouseCursorPosition: location,

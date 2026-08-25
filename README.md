@@ -79,11 +79,36 @@ which in text or a terminal shows up as a selection you never asked for.
 
 **The finger's own motion is never reimplemented.** macOS still moves the
 cursor, with its own acceleration; what the app adds is the drag semantics over
-the top — a `leftMouseDown` to begin, a `leftMouseDragged` echoing the cursor's
-position on every frame, and a `leftMouseUp` to finish. That echo is not
-optional: a synthetic press leaves the button logically down but does *not* make
-the window server treat trackpad motion as dragging, so without it a window
-being moved sits still and only redraws when you let go.
+the top — a `leftMouseDown` to begin, a `leftMouseUp` to finish, and in between
+the system's own motion events relabelled as drags.
+
+That relabelling is not optional. A synthetic press leaves the button logically
+down but does *not* make the window server treat trackpad motion as dragging: it
+goes on reporting the finger as `mouseMoved`, measured at ~126 Hz with not one
+`leftMouseDragged` among them. Without something in between, a window being
+moved sits still and only redraws when you let go.
+
+The obvious fix is to post a `leftMouseDragged` of your own on every frame,
+echoing the cursor. That is what the app used to do, and it is wrong in a way
+that only shows up in one place. It leaves the system's `mouseMoved` events
+untouched and adds a second stream alongside them — ~102 Hz of ours interleaved
+one-for-one with the system's ~126 Hz — and AppKit only coalesces *adjacent*
+motion events of the same type. Alternating between two types means nothing ever
+collapses, and the receiving app has to dequeue all ~225 events a second.
+
+A window move shrugs that off; it is one process doing cheap work per event. A
+drag *session* does not. Dragging a file out of Finder or an image out of Photo
+Booth costs a hit test and a cross-process `draggingUpdated:` per event, so the
+session falls behind and the drag image retraces the pointer's path a second or
+two late while the pointer itself stays perfectly responsive.
+
+So the app posts nothing during a drag it drives. An active event tap flips the
+system's `mouseMoved` to `leftMouseDragged` in place instead, for as long as the
+drag lasts — one event per frame, one type, coalescable, which is what a real
+drag looks like. The tap is switched on for the length of a drag and off again
+after, runs on its own thread so nothing on the main run loop can stall the
+pointer, and needs no permission beyond the Accessibility grant the app already
+has. Only the edge pan is still posted, because no system event describes it.
 
 There is no recogniser in the loop and no timer, so the next drag can begin as
 soon as your finger lands.

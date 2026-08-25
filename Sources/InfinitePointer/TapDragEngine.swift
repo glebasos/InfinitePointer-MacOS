@@ -15,9 +15,10 @@ import CoreGraphics
 /// dragging" switched off in Accessibility, this watches the raw contact stream
 /// for tap → gap → hold and drives the drag directly: press on the hold,
 /// release the instant the pad clears, and nothing in between — pointer motion
-/// is still the system's own, because a synthetic `leftMouseDown` leaves the
-/// button logically down and the window server reports movement as
-/// `leftMouseDragged` for as long as it stays that way.
+/// is still the system's own. A synthetic `leftMouseDown` leaves the button
+/// logically down, but the window server goes on reporting the finger as
+/// `mouseMoved` rather than `leftMouseDragged`, so `MotionTap` retypes those in
+/// place for the length of the drag.
 ///
 /// Nothing to wait for, so a drag can start again immediately.
 ///
