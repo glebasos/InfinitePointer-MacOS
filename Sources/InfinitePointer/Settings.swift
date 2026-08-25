@@ -80,19 +80,35 @@ final class Settings {
 
     /// How long after a tap a fresh contact may still turn into a drag.
     ///
-    /// The one number worth exposing. Too generous and an ordinary click
-    /// followed by moving the pointer becomes an accidental drag — which is
-    /// most obvious in text and terminals, where a stray drag selects
-    /// something. Too tight and the gesture stops answering.
+    /// No longer in the menu, and read-only here. It used to be a slider,
+    /// because it used to be a trade: long enough to answer reliably against
+    /// short enough that an ordinary click followed by moving the pointer did
+    /// not become a drag. That trade is gone — past
+    /// `TapDragEngine.K.deliberateGap` a re-plant has to sit still before it can
+    /// drag at all, so the accidental case is caught inside the window instead
+    /// of by shrinking it, and the honest advice for the slider became "leave
+    /// it where it is".
     ///
-    /// Clamped on the way in and out, so a hand-edited defaults value cannot
-    /// leave the gesture impossible to perform or impossible to avoid.
+    /// Worse than useless, in fact: the obvious thing to reach for when a drag
+    /// happens by accident was to shorten it, and shortening it below
+    /// `deliberateGap` switches off the rule that prevents exactly that. A
+    /// control that punishes the intuition it invites is not a preference.
+    ///
+    /// Still adjustable for anyone who wants to, and still clamped so that a
+    /// hand-edited value cannot leave the gesture impossible to perform or
+    /// switch off the settle rule:
+    ///
+    ///     defaults write com.gleb.infinitepointer dragWindow -float 0.3
+    ///
     var dragWindow: Double {
-        get { Settings.clampDragWindow(defaults.double(forKey: Key.dragWindow)) }
-        set { defaults.set(Settings.clampDragWindow(newValue), forKey: Key.dragWindow) }
+        Settings.clampDragWindow(defaults.double(forKey: Key.dragWindow))
     }
 
-    static let dragWindowRange: ClosedRange<Double> = 0.08...0.50
+    /// The floor is `TapDragEngine.K.deliberateGap`: below it every eligible
+    /// re-plant is inside the deliberate tier and drags on movement again,
+    /// which is the behaviour this range exists to keep reachable-but-not-
+    /// accidental.
+    private static let dragWindowRange: ClosedRange<Double> = 0.13...0.50
 
     private static func clampDragWindow(_ value: Double) -> Double {
         guard value > 0 else { return 0.25 }

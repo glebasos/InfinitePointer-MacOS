@@ -36,15 +36,35 @@ final class TapDragEngine {
         static let tapMaxDuration: Double = 0.30
         /// In normalized pad units — about 4 mm on a built-in trackpad.
         static let tapMaxTravel: Float = 0.03
-        // The gap between the tap lifting and the hold landing is the one
-        // threshold the user can set — see `Settings.dragWindow`.
+        // The outer bound on the gap between the tap lifting and the hold
+        // landing is `Settings.dragWindow`, 250 ms, which is no longer in the
+        // menu — `deliberateGap` below took over the job it was there for.
         /// How long the hold must last before it becomes a drag. Comfortably
         /// longer than the tap-to-click threshold, so a quick double-tap stays a
         /// double-click rather than turning into a zero-length drag.
         static let holdToDrag: Double = 0.18
         /// …or how far it must travel, whichever comes first. A drag that opens
-        /// with movement should not have to wait out the hold timer.
+        /// with movement should not have to wait out the hold timer — but only
+        /// when the gap before it says the movement was meant as a drag. See
+        /// `deliberateGap`.
         static let moveToDrag: Float = 0.010
+        /// How soon after the tap a re-plant has to land to be read as part of
+        /// the same gesture.
+        ///
+        /// Measured on this machine: across 11 deliberate tap-drags every
+        /// re-plant landed 80–128 ms after the tap lifted, and across 6
+        /// click-then-move-the-pointer-away gestures every one landed at
+        /// 136 ms or later. Nothing else separated them — the two overlap
+        /// almost exactly on opening speed (0.32–0.84 pad/s deliberate against
+        /// 0.20–2.66 accidental), so how fast the finger leaves says nothing
+        /// about what it meant.
+        ///
+        /// Frames arrive every 8 ms, so that is one frame of margin, which is
+        /// far too little to hang a yes/no on. It is not one: a gap past this
+        /// does not forbid a drag, it only means movement no longer starts one
+        /// and the finger has to sit still for `holdToDrag` instead. Landing on
+        /// the wrong side of it costs 180 ms, not the gesture.
+        static let deliberateGap: Double = 0.130
         /// How long someone else's button press must last before this stands
         /// aside for it. Tap-to-click posts its own press and release about
         /// 19 ms apart — at 125 Hz that is sampled often enough to land on it,
@@ -53,6 +73,15 @@ final class TapDragEngine {
         static let foreignClickHold: Double = 0.05
         /// Least time between two reads of the drag-style preferences.
         static let styleRecheck: Double = 1.0
+
+        /// Points in the opening of a hold at which its travel is recorded, for
+        /// tuning the rule that has to tell a drag being planted apart from the
+        /// pointer being swept away from something just clicked. See
+        /// `logOpening`. Measurement only — nothing reads these to decide.
+        static let openCheckpoints: [Double] = [0.020, 0.040, 0.060, 0.100]
+        /// Frames whose timestamps are this close together say nothing useful
+        /// about speed; dividing by the interval would report a wild one.
+        static let minSampleTime: Double = 0.004
     }
 
     private enum Phase {
@@ -90,6 +119,18 @@ final class TapDragEngine {
     /// so the tail of one looks exactly like a short stationary tap — and
     /// without this, scrolling and then moving the pointer starts a drag.
     private var sawMultipleContacts = false
+
+    // MARK: Opening-motion measurement
+
+    /// Travel at each of `K.openCheckpoints`, -1 for one not reached. Fixed
+    /// size so the hot path never allocates.
+    private var openTravel = [Float](repeating: -1, count: K.openCheckpoints.count)
+    private var openReached = 0
+    private var openPeakSpeed: Double = 0
+    private var openGap: Double = 0
+    private var lastHoldX: Float = 0
+    private var lastHoldY: Float = 0
+    private var lastHoldTime: Double = 0
 
     // MARK: Shared with the main thread
 
@@ -133,8 +174,13 @@ final class TapDragEngine {
 
     /// Re-read the configuration. Cheap, and worth doing whenever the user is
     /// demonstrably present — waking the machine, opening the menu.
+    ///
+    /// Includes the drag window, which nothing in the menu writes any more: a
+    /// hand-edited `defaults write` is now the only way it changes, and picking
+    /// it up on the next menu open beats making someone relaunch the app.
     func refresh() {
         refreshStyle()
+        refreshSettings()
     }
 
     private func refreshStyle() {
@@ -235,6 +281,7 @@ final class TapDragEngine {
             // be judged when the next contact actually arrives.
             if count == 1 {
                 if timestamp - armedAt <= tapGap {
+                    openGap = timestamp - armedAt
                     enter(.hold, at: timestamp, x: x, y: y)
                 } else {
                     enter(.touch, at: timestamp, x: x, y: y)
@@ -244,10 +291,30 @@ final class TapDragEngine {
             }
 
         case .hold:
-            guard count == 1 else { phase = .idle; break }
+            guard count == 1 else {
+                logOpening("abandoned, pad changed", at: timestamp)
+                phase = .idle
+                break
+            }
             travel = max(travel, distance(x, y))
-            if timestamp - phaseSince >= K.holdToDrag || travel >= K.moveToDrag {
+            sampleOpening(x, y, at: timestamp)
+
+            // A finger that has sat still this long is holding something, and
+            // how it got here no longer matters.
+            if timestamp - phaseSince >= K.holdToDrag {
                 beginDrag(at: timestamp)
+                break
+            }
+            guard travel >= K.moveToDrag else { break }
+
+            // Movement this early is either a drag being pushed or the pointer
+            // being swept away from whatever the tap just clicked. The gap
+            // before it is the only thing measured that tells them apart.
+            if openGap <= K.deliberateGap {
+                beginDrag(at: timestamp)
+            } else {
+                logOpening("abandoned, read as a pointer sweep", at: timestamp)
+                phase = .idle
             }
 
         case .dragging:
@@ -262,6 +329,54 @@ final class TapDragEngine {
         originX = x
         originY = y
         travel = 0
+        if case .hold = next {
+            for i in openTravel.indices { openTravel[i] = -1 }
+            openReached = 0
+            openPeakSpeed = 0
+            lastHoldX = x
+            lastHoldY = y
+            lastHoldTime = timestamp
+        }
+    }
+
+    // MARK: Opening-motion measurement
+
+    /// Record how the hold opened: how far it had travelled at each checkpoint,
+    /// and the fastest it moved between two frames.
+    ///
+    /// Costs a square root and a couple of comparisons per frame, and decides
+    /// nothing. It is here because the rule that tells a planted drag from a
+    /// pointer sweep is worth deriving from real gestures rather than guessed
+    /// at, the way every other constant in this file was.
+    private func sampleOpening(_ x: Float, _ y: Float, at timestamp: Double) {
+        let dt = timestamp - lastHoldTime
+        if dt >= K.minSampleTime {
+            let dx = Double(x - lastHoldX)
+            let dy = Double(y - lastHoldY)
+            openPeakSpeed = max(openPeakSpeed, (dx * dx + dy * dy).squareRoot() / dt)
+            lastHoldX = x
+            lastHoldY = y
+            lastHoldTime = timestamp
+        }
+        let held = timestamp - phaseSince
+        while openReached < K.openCheckpoints.count, held >= K.openCheckpoints[openReached] {
+            openTravel[openReached] = travel
+            openReached += 1
+        }
+    }
+
+    /// One line per hold, whichever way it went. Speeds are in pad widths per
+    /// second, the same unit the edge engine measures headings in — 0.20 there
+    /// is about 3 cm/s, so 1.0 is roughly 15 cm/s.
+    private func logOpening(_ verdict: String, at timestamp: Double) {
+        guard case .hold = phase else { return }
+        let profile = K.openCheckpoints.indices
+            .map { openTravel[$0] < 0 ? "  --  " : String(format: "%.3f", openTravel[$0]) }
+            .joined(separator: " ")
+        let line = String(format: "opening: gap %3d ms  travel@20/40/60/100ms %@  peak %5.2f pad/s  -> %@ after %d ms",
+                          Int((openGap * 1000).rounded()), profile, openPeakSpeed,
+                          verdict, Int(((timestamp - phaseSince) * 1000).rounded()))
+        Trace.drag.debug("\(line, privacy: .public)")
     }
 
     private func distance(_ x: Float, _ y: Float) -> Float {
@@ -271,6 +386,7 @@ final class TapDragEngine {
     }
 
     private func beginDrag(at timestamp: Double) {
+        logOpening("drag", at: timestamp)
         let posted = writer.pressDrag()
         Trace.drag.debug("drag start posted=\(posted)")
         guard posted else { phase = .idle; return }

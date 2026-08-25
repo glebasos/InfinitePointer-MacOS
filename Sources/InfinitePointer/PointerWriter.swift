@@ -4,8 +4,8 @@ import CoreGraphics
 /// The one place drag events are posted.
 ///
 /// Both engines have something to say about where the drag is — the tap-drag
-/// engine echoing the cursor so the drag tracks at all, the edge engine pushing
-/// it further than the finger can reach — and they say it about the same frame.
+/// engine that a drag is live at all, the edge engine pushing the pointer
+/// further than the finger can reach — and they say it about the same frame.
 /// Letting each post its own event does not merely duplicate work, it fights:
 /// a `CGEvent` carries a cursor position, and the cursor read back after a post
 /// has not caught up with it yet, so the second writer computes a delta that
@@ -13,7 +13,7 @@ import CoreGraphics
 ///
 /// So neither of them posts. The edge engine contributes an offset, the
 /// tap-drag engine contributes nothing but the knowledge that a drag is live,
-/// and exactly one event goes out per frame carrying both.
+/// and at most one event goes out per frame carrying whatever that came to.
 ///
 /// Uses `CGEvent` posting rather than `CGWarpMouseCursorPosition`: warping moves
 /// the cursor without telling the front app that a drag is in progress, so the

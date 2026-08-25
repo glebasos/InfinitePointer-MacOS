@@ -3,10 +3,12 @@ import Foundation
 /// Which dragging gesture the trackpad is configured for, in
 /// System Settings ▸ Accessibility ▸ Pointer Control ▸ Trackpad Options.
 ///
-/// This has to be read rather than assumed, because the moment a drag is
-/// *meant* to end is different in each style. Ending a drag on lift is right
-/// for two of them and actively destroys the third: with drag lock, staying
-/// held after the lift is the entire point of the feature.
+/// Read rather than assumed, because it says which recogniser is in charge.
+/// Only `.unused` leaves the gesture free for this app to implement; every
+/// other style means macOS is already watching for the same fingers, and two
+/// recognisers on one gesture is worse than either alone. The `title` is what
+/// the menu shows, so a feature that is switched on but standing down says why
+/// instead of looking broken.
 enum DragStyle: Equatable {
     /// Double-tap and drag; lifting ends the drag.
     case withoutDragLock
@@ -17,12 +19,6 @@ enum DragStyle: Equatable {
     /// No dragging gesture at all — only a physical click-and-hold, which the
     /// hardware releases immediately and which therefore needs no help.
     case unused
-
-    /// Styles where all fingers leaving the pad is the end of the drag.
-    var endsOnLift: Bool { self == .withoutDragLock || self == .threeFingerDrag }
-
-    /// Styles where a brief, stationary tap is the end of the drag.
-    var endsOnTap: Bool { self == .withDragLock }
 
     var title: String {
         switch self {

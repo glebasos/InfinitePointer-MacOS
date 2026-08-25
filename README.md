@@ -63,12 +63,31 @@ contact stream that drives edge continuation is watched for tap → gap → hold
 
 - a contact under 0.30 s that travels less than 4% of the pad is the opening tap
 - a new contact within the **drag window** of that tap becoming the hold
-  (80–500 ms, 250 ms by default, set with the slider in the menu)
-- the hold becomes a drag once it has lasted 0.18 s **or** moved 1% of the pad,
-  whichever comes first — long enough that a quick double-tap stays a
-  double-click instead of turning into a zero-length drag, and immediate once
-  you actually start moving
+  (250 ms)
+- the hold becomes a drag once it has lasted 0.18 s — long enough that a quick
+  double-tap stays a double-click instead of turning into a zero-length drag
+- **or** immediately, the moment it moves 1% of the pad, if the gap before it
+  was under 130 ms
 - the pad clearing ends it, in the same frame
+
+That last pair is one rule split in two, and the split is what stops an ordinary
+click from turning into a drag when you move the pointer off whatever you just
+clicked — an app in the Dock, a chat in a messenger.
+
+Both gestures are a tap, a gap, a re-plant and then movement, and the only thing
+that separates them is the gap. Measured here: across 11 deliberate tap-drags
+every re-plant landed 80–128 ms after the tap lifted, and across 6
+click-then-move-away gestures every one landed at 136 ms or later. How fast the
+finger then leaves says nothing — the two overlap almost exactly on opening
+speed, 0.32–0.84 pad widths per second deliberate against 0.20–2.66 accidental,
+because sweeping the pointer away is often perfectly gentle.
+
+One frame of margin is too little to hang a yes/no on, so it is not one. Past
+130 ms a drag is not refused, it is only made to prove itself: movement stops
+being enough and the finger has to sit still for the full 0.18 s instead.
+Guessing wrong costs 180 ms of waiting, never the gesture. Under 130 ms, where
+the re-plant is unambiguously part of one motion, the drag still starts the
+instant you push.
 
 A contact is only eligible to open a tap if nothing else has been on the pad
 since it was last empty. Fingers do not leave together at the end of a
@@ -129,9 +148,13 @@ looked completely dead during an app-driven drag for precisely this reason.
 So neither engine posts. `EdgeDragEngine` contributes an offset with `panBy`,
 `TapDragEngine` contributes only the fact that a drag is live, and
 `TrackpadSource.afterFrame` fires once every observer has been through — at
-which point `PointerWriter.flushDrag()` sends a single event carrying both. The
-engines are order-independent as a result, which is one fewer thing to get wrong
-later.
+which point `PointerWriter.flushDrag()` sends at most one event carrying
+whatever they jointly decided. The engines are order-independent as a result,
+which is one fewer thing to get wrong later.
+
+"At most" is usually none. Since the finger's own motion became the tap's job,
+the only thing left for the writer to say during an app-driven drag is the pan,
+so on a frame where nothing ran into an edge no event goes out at all.
 
 One subtlety worth knowing about, because it made the gesture unreliable until
 it was handled: with tap-to-click on, the opening tap posts a real
@@ -145,14 +168,16 @@ everything else if macOS's dragging is switched back on: the app re-reads that
 preference whenever a touch sequence begins, at most once a second, and stands
 down. The menu says which of the two is in charge.
 
-Measured: **0.0% CPU idle, 11 MB memory footprint, 206 KB binary.**
+Measured: **0.0% CPU idle, 11 MB memory footprint, 257 KB binary.**
 
 ## Requirements
 
 - macOS 13+ (developed and verified on macOS 26.6, Apple Silicon)
 - **Accessibility permission** — required to post events at all: to move the
-  pointer, and to press and release the button. The app prompts on first launch;
-  the menu shows a warning until it is granted.
+  pointer, to press and release the button, and to run the tap that relabels
+  motion as dragging. The app prompts on first launch; the menu shows a warning
+  until it is granted. Input Monitoring is *not* needed — that is only for the
+  listen-only taps in `spike/`.
 - For **Trackpad Dragging**: "Use trackpad for dragging" switched **off** in
   System Settings ▸ Accessibility ▸ Pointer Control ▸ Trackpad Options.
 - Command Line Tools only; Xcode is not needed to build.
@@ -244,15 +269,19 @@ All in the menu bar dropdown:
 |---|---|
 | **Edge Drag Continuation** | The edge-pan half. Off means unsubscribed, not ignored |
 | **Trackpad Dragging** | Tap-then-hold dragging, done by the app. Shows which of the two is in charge |
-| **Drag window** | 80–500 ms slider, shown while the app is the one dragging. How long after a tap a new contact may still start a drag |
 | **Speed** | Slow 350 / Normal 600 / Fast 1100 / Extreme 1900 points per second at full edge penetration |
 | **Edge Sensitivity** | Width of the trigger band: Narrow 4% / Normal 6% / Wide 10% of the pad |
 | **Launch at Login** | Via `SMAppService`; requires the app to live in /Applications |
 
+Nothing about the drag gesture itself is here — see the last section for why,
+and for the one `defaults` key that is still settable by hand.
+
 ## Tuning notes
 
-Constants live in `EdgeDragEngine.K`, and were derived from real measurements
-(see `spike/`):
+Constants live in the two engines' `K` enums, and were derived from real
+measurements (see `spike/`) rather than picked by feel.
+
+### `EdgeDragEngine.K`
 
 - `minContactSize = 0.30` — firm edge contacts measure ~0.83, grazes ~0.14, so
   this cleanly rejects a resting thumb.
@@ -265,6 +294,40 @@ Constants live in `EdgeDragEngine.K`, and were derived from real measurements
   direction reading is noise.
 - `maxHeadingAngle = 60°` — furthest the heading may pull the pan off the edge
   normal.
+
+### `TapDragEngine.K`
+
+- `tapMaxDuration = 0.30` / `tapMaxTravel = 0.03` — what still counts as the
+  opening tap. Deliberately looser than the edge engine's contact filter: a
+  quick tap can measure as little as 0.2, and missing it loses the whole
+  gesture. Palm rejection here comes from the tap-then-hold shape instead.
+- `holdToDrag = 0.18` — how long a still hold takes to become a drag.
+  Comfortably longer than the tap-to-click threshold, so a quick double-tap
+  stays a double-click rather than a zero-length drag.
+- `moveToDrag = 0.010` — or 1% of the pad of movement, instead of the wait.
+- `deliberateGap = 0.130` — which of those two applies. Measured across 11
+  deliberate tap-drags and 6 click-then-move-the-pointer-away gestures: every
+  deliberate re-plant landed 80–128 ms after the tap lifted, every accidental
+  one at 136 ms or later, and nothing else told them apart. Opening speed
+  overlapped almost exactly — 0.32–0.84 pad widths/second deliberate against
+  0.20–2.66 accidental — because sweeping the pointer away is often perfectly
+  gentle. Past this gap `moveToDrag` stops applying and only `holdToDrag` can
+  start a drag, so the cost of landing on the wrong side of a one-frame margin
+  is 180 ms rather than the gesture.
+- `foreignClickHold = 0.05` — how long someone else's button press must last
+  before the app stands aside for it. With tap-to-click on, the opening tap
+  posts a real press/release pair ~19 ms apart, and treating that as the user
+  taking the button would abandon the gesture it just started.
+
+The trace behind those numbers is still compiled in — `TapDragEngine` logs one
+`opening:` line per hold with the gap, the travel at 20/40/60/100 ms and the
+peak speed, whichever way it went:
+
+```
+opening: gap 112 ms  travel@20/40/60/100ms 0.003 0.009  --  --  peak  0.35 pad/s  -> drag after 56 ms
+```
+
+### Pad geometry
 
 Pad coordinates are normalized to 0…1 on both axes, but the surface is not
 square (`MTDeviceGetSensorSurfaceDimensions` reports 142.7 × 85.1 mm here), so
@@ -284,10 +347,15 @@ breaks something:
 - `mtdims.swift` — prints the physical surface and sensor-grid dimensions of
   every attached trackpad. No interaction needed; run it to check the aspect
   ratio the diagonal logic depends on.
-- `taplist.swift` — lists every event tap on the system. Kept from the earlier
-  approach: useful for confirming the app installs no tap at all, and for
+- `taplist.swift` — lists every event tap on the system. Useful for checking
+  that the app's own tap is enabled only while a drag is running, and for
   finding out which other process is intercepting input when something feels
   wrong.
+- `dragflood.swift` — what the event stream looks like while a drag is running:
+  rate, how much of it the app is responsible for, how stale each event is on
+  delivery, and how long the runs of same-type events are. This is what found
+  the drag-session lag — ~225 Hz of perfectly alternating types, so nothing
+  coalesced. Same Input Monitoring caveat as `dragtrace.swift` below.
 - `dragtrace.swift` — finger transitions and left-button events on one clock.
   This is what measured the cooldown. Its event half needs **Input Monitoring**,
   not just Accessibility — a listen-only tap is created successfully without it
@@ -305,6 +373,12 @@ breaks something:
   a future macOS could break it.
 - Not sandboxed, so it cannot ship on the Mac App Store. This is a personal tool.
 - Apps that read raw HID motion (some games) will ignore the synthetic events.
+- The tap that relabels motion sits at the session tap, downstream of where the
+  cursor is positioned, so it cannot affect pointer movement. The trade is that
+  anything reading events *upstream* of it still sees `mouseMoved` during a
+  drag. Nothing that receives events through normal app delivery is affected,
+  which is every drag destination; moving the tap to the HID tap is the fix if
+  something ever is.
 - Left button only.
 - The pan offset and the finger's own motion are combined by adding them, which
   assumes the pointer has settled where the previous frame put it. At 125 Hz it
@@ -314,11 +388,16 @@ breaks something:
   not reimplemented — three fingers do not move the pointer on their own, so it
   would mean driving the cursor as well and matching Apple's acceleration curve
   by hand.
-- Only the drag window is adjustable. It is the threshold that decides whether
-  an ordinary click followed by moving the pointer becomes an accidental drag —
-  most noticeable in text and terminals, where a stray drag selects something —
-  so it is the one worth reaching for first. Shorten it if drags happen by
-  accident, lengthen it if the gesture stops answering. The rest of the
-  thresholds are still constants in `TapDragEngine.K`.
+- Nothing about the drag gesture is in the menu. There used to be a drag-window
+  slider, and it was removed once the settle rule made it dishonest: the obvious
+  thing to reach for when a drag happened by accident was to shorten the window,
+  and shortening it past 130 ms switches off the rule that prevents exactly
+  that. A control that punishes the intuition it invites is worse than no
+  control. The window is still readable and still settable by hand, clamped to
+  130–500 ms so it cannot swallow the inner threshold:
+
+      defaults write com.gleb.infinitepointer dragWindow -float 0.3
+
+  The rest of the thresholds are constants in `TapDragEngine.K`.
 - macOS is not told that dragging has been switched off on its behalf; that is
   the user's own setting, deliberately. The app only reads it.
