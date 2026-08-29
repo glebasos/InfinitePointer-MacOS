@@ -190,16 +190,25 @@ open /Applications/InfinitePointer.app
 ```
 
 Other targets: `make bundle` (build without installing), `make run`,
-`make dist` (universal, shareable build — see below), `make uninstall`,
-`make spike` (build the calibration tools), `make clean`.
+`make dmg` / `make dist` (universal, shareable build — see below),
+`make uninstall`, `make spike` (build the calibration tools), `make clean`.
 
 ### Sharing a build
 
 ```
-make dist
+make dmg
 ```
 
-Produces `dist/InfinitePointer.zip` — universal (arm64 + x86_64) and signed
+Produces `dist/InfinitePointer-1.0.dmg` — the app, an `/Applications` alias to
+drag it onto, and a `Read Me First.txt` carrying the instructions below. They
+live *inside* the image on purpose: a covering email is the part that gets lost,
+and every recipient hits the Gatekeeper refusal.
+
+`make dist` builds the same app as `dist/InfinitePointer.zip` instead. Both wrap
+`make dist-app`, and the version in the disk image's name and volume label comes
+from `CFBundleShortVersionString` in `Resources/Info.plist`.
+
+The app in either is universal (arm64 + x86_64) and signed
 **ad-hoc**, not with the local certificate. That distinction is the whole point:
 the certificate from `setup-signing.sh` is trusted on this machine only, so
 anywhere else its chain fails to validate, and macOS reports the app as damaged
@@ -212,7 +221,7 @@ The universal build uses two `--triple` builds and `lipo`, because
 
 What the recipient has to do, once:
 
-1. Unzip, move to `/Applications`, try to open it — macOS will refuse.
+1. Drag it to `/Applications`, try to open it — macOS will refuse.
 2. System Settings ▸ Privacy & Security ▸ scroll down ▸ **Open Anyway**.
    (Equivalently, `xattr -dr com.apple.quarantine /Applications/InfinitePointer.app`.)
 3. Grant **Accessibility** when asked — nothing works without it.

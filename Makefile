@@ -6,6 +6,8 @@ BUNDLE   := $(APP).app
 BUILDDIR := .build/release
 DEST     := /Applications
 DISTDIR  := dist
+STAGE    := $(DISTDIR)/stage
+VERSION  := $(shell /usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Resources/Info.plist)
 ARM_BIN  := .build/arm64-apple-macosx/release/$(APP)
 X86_BIN  := .build/x86_64-apple-macosx/release/$(APP)
 # Signing identity. Defaults to the self-signed certificate created by
@@ -18,7 +20,7 @@ X86_BIN  := .build/x86_64-apple-macosx/release/$(APP)
 CERT_CN  := InfinitePointer Code Signing
 SIGN_ID  ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep -qF "$(CERT_CN)" && echo "$(CERT_CN)" || echo "-")
 
-.PHONY: all build bundle sign install uninstall run clean spike dist
+.PHONY: all build bundle sign install uninstall run clean spike dist-app dist dmg
 
 all: bundle
 
@@ -54,7 +56,7 @@ run: bundle
 	-pkill -x $(APP)
 	open $(BUNDLE)
 
-# A build to hand to somebody else.
+# The bundle both of the share-with-somebody-else targets wrap.
 #
 # Signed ad-hoc rather than with the local certificate, which matters: that
 # certificate is trusted on this machine only, so anywhere else its chain fails
@@ -64,7 +66,7 @@ run: bundle
 #
 # Universal, because `swift build --arch` needs full Xcode but two --triple
 # builds and lipo do not.
-dist:
+dist-app:
 	swift build -c release --triple arm64-apple-macosx13.0
 	swift build -c release --triple x86_64-apple-macosx13.0
 	rm -rf $(BUNDLE) $(DISTDIR)
@@ -73,11 +75,32 @@ dist:
 	cp Resources/Info.plist $(BUNDLE)/Contents/Info.plist
 	printf 'APPL????' > $(BUNDLE)/Contents/PkgInfo
 	codesign --force --sign - --options runtime $(BUNDLE)
-	ditto -c -k --keepParent $(BUNDLE) $(DISTDIR)/$(APP).zip
-	@echo
 	@lipo -info $(BUNDLE)/Contents/MacOS/$(APP)
 	@codesign -dv $(BUNDLE) 2>&1 | grep -E 'Signature|Format'
+
+# A zip to hand to somebody else.
+dist: dist-app
+	ditto -c -k --keepParent $(BUNDLE) $(DISTDIR)/$(APP).zip
+	@echo
 	@echo "ready to send: $(DISTDIR)/$(APP).zip"
+
+# The same build as a disk image: mount, drag onto the Applications alias, done.
+#
+# Ships with the Gatekeeper instructions inside the image rather than in the
+# covering message, because the covering message is what gets lost. Without a
+# Developer ID certificate the app cannot be notarised, so every recipient sees
+# the unidentified-developer refusal on first launch and needs the way past it.
+dmg: dist-app
+	rm -rf $(STAGE)
+	mkdir -p $(STAGE)
+	cp -R $(BUNDLE) $(STAGE)/
+	ln -s /Applications $(STAGE)/Applications
+	cp Resources/dmg-readme.txt "$(STAGE)/Read Me First.txt"
+	hdiutil create -volname "$(APP) $(VERSION)" -srcfolder $(STAGE) \
+		-ov -format UDZO -quiet "$(DISTDIR)/$(APP)-$(VERSION).dmg"
+	rm -rf $(STAGE)
+	@echo
+	@echo "ready to send: $(DISTDIR)/$(APP)-$(VERSION).dmg"
 
 spike:
 	swiftc -O spike/mtspike.swift  -o spike/mtspike

@@ -9,6 +9,10 @@ import CoreGraphics
 /// already knows which way it was heading — and a drag that ran diagonally into
 /// the right edge carries on diagonally instead of snapping to straight right.
 ///
+/// A finger only counts as parked at the edge if it got there by travelling:
+/// one that touched down inside the edge band and stayed there is a tap or a
+/// click that landed near the rim, and gets no pan until it pushes outward.
+///
 /// The multitouch frame callback *is* the clock. It fires at ~125 Hz while any
 /// finger is in contact and stops entirely when the pad is untouched, so there
 /// is no timer and no polling anywhere — idle cost is zero scheduled work.
@@ -46,9 +50,20 @@ final class EdgeDragEngine {
         static let maxHeadingAngle: Double = 60 * .pi / 180
         static let maxHeadingCos: Double = cos(maxHeadingAngle)
         static let maxHeadingSin: Double = sin(maxHeadingAngle)
+
+        /// A finger that has never been anywhere but the edge band never asked
+        /// to pan: a click or a double-click that happens to land near the rim
+        /// is exactly that, and today it drifts. So a contact only earns the
+        /// right to drive by being seen outside the band, or by being pushed
+        /// this much further out than the innermost point it has held — in pad
+        /// widths, so a little over 4 mm. Large enough to clear the centroid
+        /// creep of a finger flattening as it lands, small enough to be an
+        /// unremarkable nudge when a drag really did start at the rim.
+        static let armPush: Float = 0.03
     }
 
-    /// One finger's smoothed motion, in normalized pad units per second.
+    /// One finger's smoothed motion, in normalized pad units per second, plus
+    /// whether it has done anything to deserve driving a pan.
     private struct ContactMotion {
         let identifier: Int32
         var x: Float
@@ -56,6 +71,14 @@ final class EdgeDragEngine {
         var vx: Double
         var vy: Double
         var lastSeen: UInt64
+        /// Has this contact either been outside the edge band, or pushed
+        /// outward from where it settled? Until then it cannot pan.
+        var armed: Bool
+        /// The innermost the contact has been on each axis, as distance from
+        /// the middle of the pad. The baseline an outward push is measured
+        /// against, so a finger that backs off and pushes again re-arms.
+        var anchorInsetX: Float
+        var anchorInsetY: Float
     }
 
     private let source: TrackpadSource
@@ -67,7 +90,13 @@ final class EdgeDragEngine {
     private var maxSpeed: Double = Settings.Speed.normal.maxPointsPerSecond
     private var margin: Float = Settings.EdgeSensitivity.normal.margin
     /// Cached from the device for the same reason.
-    private var aspect: Double = MultitouchBridge.defaultSurfaceAspect
+    private var aspect: Double = MultitouchBridge.defaultSurfaceAspect {
+        didSet { armPushY = EdgeDragEngine.pushThresholdY(aspect: aspect) }
+    }
+    /// `K.armPush` again, in normalized *height* units: the pad is wider than
+    /// it is tall, so the same physical push covers more of the y axis.
+    private var armPushY: Float =
+        EdgeDragEngine.pushThresholdY(aspect: MultitouchBridge.defaultSurfaceAspect)
 
     // Hot-path state. Only ever touched on the multitouch thread.
     private var dwellSince: Double = 0
@@ -148,6 +177,9 @@ final class EdgeDragEngine {
         var strongest: Float = 0
         var driver: Int32 = -1
         for touch in touches where touch.isTouching && touch.size >= K.minContactSize {
+            // A finger that has only ever sat in the band is a tap or a click
+            // that happened to land near the rim, not a drag asking to carry on.
+            guard isArmed(touch.identifier) else { continue }
             let px = penetration(touch.x)
             let py = penetration(touch.y)
             let magnitude = max(abs(px), abs(py))
@@ -225,10 +257,17 @@ final class EdgeDragEngine {
 
         for touch in touches where touch.isTouching {
             guard let i = contacts.firstIndex(where: { $0.identifier == touch.identifier }) else {
+                // Born outside the band: it can only reach an edge by travelling
+                // there, so it is trusted from the start. Born inside it, and it
+                // has to earn the pan by pushing outward.
+                let outside = penetration(touch.x) == 0 && penetration(touch.y) == 0
                 contacts.append(ContactMotion(identifier: touch.identifier,
                                               x: touch.x, y: touch.y,
                                               vx: 0, vy: 0,
-                                              lastSeen: frameCounter))
+                                              lastSeen: frameCounter,
+                                              armed: outside,
+                                              anchorInsetX: abs(touch.x - 0.5),
+                                              anchorInsetY: abs(touch.y - 0.5)))
                 continue
             }
             let instantX = Double(touch.x - contacts[i].x) / dt
@@ -238,9 +277,41 @@ final class EdgeDragEngine {
             contacts[i].x = touch.x
             contacts[i].y = touch.y
             contacts[i].lastSeen = frameCounter
+            if !contacts[i].armed { updateArming(&contacts[i]) }
         }
         // Fingers that have lifted. Removed in place, so the storage is reused.
         contacts.removeAll { $0.lastSeen != frameCounter }
+    }
+
+    /// Promote a contact that started life in the edge band, once it has shown
+    /// intent: either it left the band altogether — in which case any later
+    /// arrival at an edge is real travel — or it has been pushed `armPush`
+    /// further out than the innermost point it has held. The anchor follows the
+    /// finger inward, so backing off and pressing again always re-arms; that is
+    /// the way out for a drag that genuinely began hard against the rim, where
+    /// there is no room left to push.
+    private func updateArming(_ contact: inout ContactMotion) {
+        if penetration(contact.x) == 0 && penetration(contact.y) == 0 {
+            contact.armed = true
+            return
+        }
+        let insetX = abs(contact.x - 0.5)
+        let insetY = abs(contact.y - 0.5)
+        if insetX - contact.anchorInsetX >= K.armPush
+            || insetY - contact.anchorInsetY >= armPushY {
+            contact.armed = true
+            return
+        }
+        contact.anchorInsetX = min(contact.anchorInsetX, insetX)
+        contact.anchorInsetY = min(contact.anchorInsetY, insetY)
+    }
+
+    private func isArmed(_ identifier: Int32) -> Bool {
+        contacts.first(where: { $0.identifier == identifier })?.armed ?? false
+    }
+
+    private static func pushThresholdY(aspect: Double) -> Float {
+        Float(Double(K.armPush) * aspect)
     }
 
     /// Which way the given finger was travelling, as a unit vector in screen
