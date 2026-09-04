@@ -7,7 +7,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     private let statusItem: NSStatusItem
     private let settings: Settings
-    /// Live readout beside the slider. Rebuilt with the menu each time it opens.
 
     var onToggleEdgeDrag: ((Bool) -> Void)?
     var onToggleDragging: ((Bool) -> Void)?
@@ -112,7 +111,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                              action: #selector(selectEdge(_:))))
 
         menu.addItem(.separator())
-        let login = NSMenuItem(title: "Launch at Login", action: #selector(toggleLoginItem), keyEquivalent: "")
+        // macOS can park the login item in a "needs approval" state that
+        // shows as switched off here and cannot be switched on by asking
+        // again. Say so, and let the click go to the place that can fix it.
+        let login = NSMenuItem(title: LoginItem.needsApproval
+                                   ? "Launch at Login (needs approval in System Settings…)"
+                                   : "Launch at Login",
+                               action: #selector(toggleLoginItem), keyEquivalent: "")
         login.target = self
         login.state = LoginItem.isEnabled ? .on : .off
         menu.addItem(login)
@@ -166,6 +171,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func toggleLoginItem() {
+        if LoginItem.needsApproval {
+            LoginItem.openApprovalSettings()
+            return
+        }
         let target = !LoginItem.isEnabled
         if let error = LoginItem.setEnabled(target) {
             let alert = NSAlert()

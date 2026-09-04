@@ -9,6 +9,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var source: TrackpadSource?
     private var edgeDrag: EdgeDragEngine?
     private var tapDrag: TapDragEngine?
+    /// The one restart scheduled by the most recent wake notification. A
+    /// normal wake posts two or three of them in quick succession, and each
+    /// used to schedule its own re-enumeration.
+    private var pendingWake: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = StatusItemController(settings: settings)
@@ -62,12 +66,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleWake() {
-        // Give the trackpad driver a moment to come back before re-enumerating.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-            self?.source?.restart()
-            self?.edgeDrag?.refreshDevice()
-            self?.tapDrag?.refresh()
+        // Give the trackpad driver a moment to come back before re-enumerating,
+        // and let the last notification of a burst be the one that does it.
+        pendingWake?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingWake = nil
+            self.source?.restart()
+            self.edgeDrag?.refreshDevice()
+            self.tapDrag?.refresh()
         }
+        pendingWake = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 
     /// Both features need Accessibility to post events at all: one to move the

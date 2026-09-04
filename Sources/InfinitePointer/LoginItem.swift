@@ -9,6 +9,18 @@ enum LoginItem {
         SMAppService.mainApp.status == .enabled
     }
 
+    /// Registered, but macOS is holding it until the user approves it in
+    /// System Settings ▸ General ▸ Login Items. Registering again does nothing
+    /// visible, so a menu that only knows on/off would look broken here.
+    static var needsApproval: Bool {
+        SMAppService.mainApp.status == .requiresApproval
+    }
+
+    /// Takes the user to the Login Items pane, where the approval lives.
+    static func openApprovalSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
     /// Returns nil on success, or a human-readable reason on failure.
     @discardableResult
     static func setEnabled(_ enabled: Bool) -> String? {
