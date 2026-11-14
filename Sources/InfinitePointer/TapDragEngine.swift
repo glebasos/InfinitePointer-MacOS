@@ -71,6 +71,10 @@ final class TapDragEngine {
         /// and treating it as a real click-and-hold would abandon the gesture
         /// that this app's own opening tap just started.
         static let foreignClickHold: Double = 0.05
+        /// How long after this app's own press before the button reading up
+        /// means someone else released it. A posted event takes a moment to
+        /// reach the window server, and until it does the state still says up.
+        static let pressSettle: Double = 0.10
         /// Least time between two reads of the drag-style preferences.
         static let styleRecheck: Double = 1.0
 
@@ -93,6 +97,10 @@ final class TapDragEngine {
         /// The hold is down, waiting to qualify.
         case hold
         case dragging
+        /// A gesture was given up with a finger still down. Nothing new may
+        /// start until the pad clears, or the rest of that contact could be
+        /// read as a fresh opening tap.
+        case spent
     }
 
     private let source: TrackpadSource
@@ -104,6 +112,16 @@ final class TapDragEngine {
     private var tapGap: Double = 0.25
 
     // MARK: Multitouch-thread state
+
+    /// Held for the whole of each frame, and by every control below that
+    /// touches the state the frames use. Control comes from the main thread —
+    /// switching the feature off, a wake — and without this it could end a
+    /// drag at the same moment a frame was ending or continuing it. Only
+    /// contended when that actually happens.
+    private let frameLock = UnfairLock()
+    /// Whether frames should be acted on. A frame already in flight when the
+    /// feature is switched off still arrives after the unsubscribe.
+    private var isLive = false
 
     private var phase: Phase = .idle
     private var phaseSince: Double = 0
@@ -151,7 +169,8 @@ final class TapDragEngine {
     }
 
     func refreshSettings() {
-        tapGap = settings.dragWindow
+        let gap = settings.dragWindow
+        frameLock.locked { tapGap = gap }
     }
 
     // MARK: Control
@@ -160,15 +179,33 @@ final class TapDragEngine {
         guard token == nil else { return }
         refreshStyle()
         Trace.drag.debug("started — \(self.isActive ? "active" : "standing down, macOS is doing the dragging", privacy: .public)")
+        frameLock.locked {
+            phase = .idle
+            isLive = true
+        }
         token = source.subscribe { [weak self] touches, timestamp in
             self?.handle(touches, at: timestamp)
         }
     }
 
     func stop() {
-        if case .dragging = phase { endDrag() }
+        frameLock.locked {
+            isLive = false
+            cancelLocked()
+        }
         if let token { source.unsubscribe(token) }
         token = nil
+    }
+
+    /// End any drag in progress and start over. For the moment before the
+    /// trackpad is re-enumerated: the frame that would have reported the
+    /// lift may never come, and the button must not stay down waiting for it.
+    func reset() {
+        frameLock.locked { cancelLocked() }
+    }
+
+    private func cancelLocked() {
+        if case .dragging = phase { endDrag() }
         phase = .idle
     }
 
@@ -178,13 +215,13 @@ final class TapDragEngine {
     /// Includes the drag window, which nothing in the menu writes any more: a
     /// hand-edited `defaults write` is now the only way it changes, and picking
     /// it up on the next menu open beats making someone relaunch the app.
-    func refresh() {
-        refreshStyle()
+    func refresh(style: DragStyle = DragStyle.current()) {
+        refreshStyle(style)
         refreshSettings()
     }
 
-    private func refreshStyle() {
-        let off = DragStyle.current() == .unused
+    private func refreshStyle(_ style: DragStyle = DragStyle.current()) {
+        let off = style == .unused
         let changed = lock.locked { () -> Bool in
             let was = systemDraggingIsOff
             systemDraggingIsOff = off
@@ -198,6 +235,13 @@ final class TapDragEngine {
     // MARK: Frame handling — multitouch thread, ~125 Hz
 
     private func handle(_ touches: [Touch], at timestamp: Double) {
+        frameLock.locked {
+            guard isLive else { return }
+            handleLocked(touches, at: timestamp)
+        }
+    }
+
+    private func handleLocked(_ touches: [Touch], at timestamp: Double) {
         var count = 0
         var x: Float = 0
         var y: Float = 0
@@ -233,10 +277,29 @@ final class TapDragEngine {
             if count == 0 {
                 endDrag()
                 phase = .idle
+                return
+            }
+            // A physical click in the middle of the drag: its release has
+            // already lifted the button this drag was holding. Carrying on
+            // would report drag motion with no button down, and the release
+            // on lift would be a stray second one.
+            if timestamp - phaseSince > K.pressSettle,
+               !CGEventSource.buttonState(.combinedSessionState, button: .left) {
+                Trace.drag.debug("drag abandoned — button released elsewhere")
+                writer.abandonDrag()
+                buttonDownSince = 0
+                phase = .spent
             }
             // The motion itself is reported by the writer's per-frame flush,
             // which also folds in whatever the edge engine asked for. Posting
             // it here as well would fight that.
+            return
+        }
+
+        // Ahead of the foreign-press check below, which would otherwise send
+        // a spent contact back to idle while it is still on the pad.
+        if case .spent = phase {
+            if count == 0 { phase = .idle }
             return
         }
 
@@ -317,7 +380,7 @@ final class TapDragEngine {
                 phase = .idle
             }
 
-        case .dragging:
+        case .dragging, .spent:
             break
         }
     }

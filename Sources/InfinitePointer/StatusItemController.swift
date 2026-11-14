@@ -14,7 +14,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// Opening the menu is the one moment the user is definitely looking, so it
     /// is also when anything that may have been refused earlier — the event
     /// tap, the drag style — is worth re-checking.
-    var onMenuWillOpen: (() -> Void)?
+    ///
+    /// Handed the drag style the menu is about to show, so that it is read
+    /// once per opening rather than once by each of them.
+    var onMenuWillOpen: ((DragStyle) -> Void)?
 
     /// Set when the multitouch framework could not be loaded, so the menu can
     /// say so plainly instead of the app looking broken.
@@ -42,7 +45,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     // MARK: Menu construction
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        onMenuWillOpen?()
+        let style = DragStyle.current()
+        onMenuWillOpen?(style)
+        refreshIcon()
         menu.removeAllItems()
 
         if let reason = unsupportedReason {
@@ -70,7 +75,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         // configured elsewhere — so say plainly which of the two is in charge
         // rather than leaving a switched-on feature looking broken.
         if settings.handlesDragging {
-            let style = DragStyle.current()
             let status = NSMenuItem(
                 title: style == .unused
                     ? "Active — tap, then hold to drag"
@@ -199,8 +203,15 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         NSApp.terminate(nil)
     }
 
-    private func refreshIcon() {
+    /// Dimmed whenever the app is doing nothing: both features off, or no
+    /// Accessibility grant, which leaves everything switched on but inert.
+    /// The second used to look exactly like a working app.
+    func refreshIcon() {
         let anythingOn = settings.isEnabled || settings.handlesDragging
-        statusItem.button?.appearsDisabled = !anythingOn
+        let trusted = AXIsProcessTrusted()
+        statusItem.button?.appearsDisabled = !anythingOn || !trusted
+        statusItem.button?.toolTip = trusted
+            ? "InfinitePointer"
+            : "InfinitePointer — needs Accessibility permission"
     }
 }

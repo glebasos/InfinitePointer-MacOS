@@ -58,6 +58,7 @@ spike/mtdims
 spike/taplist
 spike/dragtrace
 spike/dragflood
+spike/mtids
 
 # ---------------------------------------------------------------------------
 # Run artifacts

@@ -109,6 +109,7 @@ spike:
 	swiftc -O spike/taplist.swift  -o spike/taplist
 	swiftc -O spike/dragtrace.swift -o spike/dragtrace
 	swiftc -O spike/dragflood.swift -o spike/dragflood
+	swiftc -O spike/mtids.swift    -o spike/mtids
 
 clean:
-	rm -rf .build $(BUNDLE) $(DISTDIR) spike/mtspike spike/mtcalib spike/mtdims spike/taplist spike/dragtrace spike/dragflood spike/*.log
+	rm -rf .build $(BUNDLE) $(DISTDIR) spike/mtspike spike/mtcalib spike/mtdims spike/taplist spike/dragtrace spike/dragflood spike/mtids spike/*.log

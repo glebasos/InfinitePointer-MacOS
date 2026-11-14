@@ -9,12 +9,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var source: TrackpadSource?
     private var edgeDrag: EdgeDragEngine?
     private var tapDrag: TapDragEngine?
-    /// The one restart scheduled by the most recent wake notification. A
-    /// normal wake posts two or three of them in quick succession, and each
-    /// used to schedule its own re-enumeration.
-    private var pendingWake: DispatchWorkItem?
+    private var deviceWatcher: DeviceWatcher?
+    /// The one restart scheduled by the most recent wake or device change. A
+    /// normal wake posts two or three notifications in quick succession, and
+    /// each used to schedule its own re-enumeration.
+    private var pendingRestart: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Two copies — the installed app and a dev build, say — would each
+        // press, release and pan, and every drag would happen twice.
+        if anotherInstanceIsRunning() {
+            NSApp.terminate(nil)
+            return
+        }
+
         statusItem = StatusItemController(settings: settings)
 
         guard let source = TrackpadSource() else {
@@ -40,8 +48,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.edgeDrag?.refreshSettings()
             self?.tapDrag?.refreshSettings()
         }
-        statusItem.onMenuWillOpen = { [weak self] in
-            self?.tapDrag?.refresh()
+        statusItem.onMenuWillOpen = { [weak self] style in
+            self?.tapDrag?.refresh(style: style)
         }
 
         // Multitouch callbacks stop firing after sleep and when a trackpad is
@@ -53,6 +61,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                     name: NSWorkspace.screensDidWakeNotification, object: nil)
         workspaceCenter.addObserver(self, selector: #selector(handleWake),
                                     name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+
+        let watcher = DeviceWatcher()
+        watcher.onChange = { [weak self] in self?.scheduleRestart(after: 1.0) }
+        deviceWatcher = watcher
+
+        // Posted whenever the Accessibility list changes. The grant itself
+        // takes a moment to land after the notification, hence the delay.
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(accessibilityChanged),
+            name: NSNotification.Name("com.apple.accessibility.api"), object: nil)
 
         requestAccessibilityIfNeeded()
 
@@ -66,18 +84,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func handleWake() {
-        // Give the trackpad driver a moment to come back before re-enumerating,
-        // and let the last notification of a burst be the one that does it.
-        pendingWake?.cancel()
+        // Give the trackpad driver a moment to come back before re-enumerating.
+        scheduleRestart(after: 1.5)
+    }
+
+    /// Let the last notification of a burst be the one that re-enumerates.
+    private func scheduleRestart(after delay: TimeInterval) {
+        pendingRestart?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.pendingWake = nil
+            self.pendingRestart = nil
+            // Re-enumerating can swallow the frame that reports a lift, and
+            // a drag waiting for it would hold the button down until the
+            // next touch. A drag that survives a restart is not worth that.
+            self.tapDrag?.reset()
             self.source?.restart()
             self.edgeDrag?.refreshDevice()
             self.tapDrag?.refresh()
         }
-        pendingWake = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+        pendingRestart = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    @objc private func accessibilityChanged() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.statusItem?.refreshIcon()
+        }
+    }
+
+    private func anotherInstanceIsRunning() -> Bool {
+        guard let id = Bundle.main.bundleIdentifier else { return false }
+        let me = ProcessInfo.processInfo.processIdentifier
+        return NSRunningApplication.runningApplications(withBundleIdentifier: id)
+            .contains { $0.processIdentifier != me && !$0.isTerminated }
     }
 
     /// Both features need Accessibility to post events at all: one to move the

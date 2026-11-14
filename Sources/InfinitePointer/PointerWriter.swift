@@ -25,6 +25,11 @@ import CoreGraphics
 /// stream down to the one event per frame an app expects. Only the pan, which
 /// no system event describes, is still posted here.
 ///
+/// Called from the multitouch thread every frame, and from the main thread
+/// when a feature is switched off mid-drag, so its state sits behind a lock.
+/// Callers may hold their own lock while calling in; this never calls out to
+/// anything that takes theirs.
+///
 /// All geometry here is in CoreGraphics global display space (top-left origin),
 /// which is what `CGDisplayBounds` and `CGEvent.location` already use — so no
 /// AppKit coordinate flipping is needed.
@@ -37,6 +42,12 @@ final class PointerWriter {
 
     private let source: CGEventSource?
     private let motionTap = MotionTap(signature: PointerWriter.signature)
+    private let lock = UnfairLock()
+
+    /// How long after a posted pan the cursor read back may still be behind
+    /// it. A release inside this window goes where the pan was sent instead.
+    private static let panSettleNanos: UInt64 = 50_000_000
+    private var lastPanAt: UInt64 = 0
 
     /// Where the drag in progress was last reported to be.
     private var lastDragPoint: CGPoint = .zero
@@ -108,8 +119,10 @@ final class PointerWriter {
     /// Accumulated rather than posted, so that it can be combined with whatever
     /// the finger itself did before a single event goes out.
     func panBy(dx: Double, dy: Double) {
-        panX += dx
-        panY += dy
+        lock.locked {
+            panX += dx
+            panY += dy
+        }
     }
 
     /// Post this frame's drag event, if there is anything to say. Called once
@@ -123,6 +136,10 @@ final class PointerWriter {
     /// window server call trackpad motion dragging, and with neither the tap
     /// nor an echo a window being moved sits still and only redraws on release.
     func flushDrag() {
+        lock.locked { flushDragLocked() }
+    }
+
+    private func flushDragLocked() {
         let dx = panX
         let dy = panY
         panX = 0
@@ -160,12 +177,17 @@ final class PointerWriter {
         event.setIntegerValueField(.eventSourceUserData, value: PointerWriter.signature)
         event.post(tap: .cghidEventTap)
         lastDragPoint = target
+        if hasPan { lastPanAt = DispatchTime.now().uptimeNanoseconds }
     }
 
     /// Begin a drag at the current pointer position. The motion that follows is
     /// reported by `flushDrag()`, once per frame.
     @discardableResult
     func pressDrag() -> Bool {
+        lock.locked { pressDragLocked() }
+    }
+
+    private func pressDragLocked() -> Bool {
         let point = location
         guard let event = CGEvent(mouseEventSource: source,
                                   mouseType: .leftMouseDown,
@@ -192,18 +214,37 @@ final class PointerWriter {
     /// means the highlight jumps or collapses at the moment you let go.
     @discardableResult
     func releaseDrag() -> Bool {
+        lock.locked { releaseDragLocked() }
+    }
+
+    /// Stop driving a drag whose button somebody else has already released —
+    /// a physical click in the middle of it. Posting a release of our own
+    /// would be a second one, landing on whatever is under the pointer.
+    func abandonDrag() {
+        lock.locked { stopDriving() }
+    }
+
+    private func stopDriving() {
         isDriving = false
         panX = 0
         panY = 0
-        // Before the release goes out, so that no motion still in flight can
+        // Before any release goes out, so that no motion still in flight can
         // land as a drag on the far side of it.
         if isRetyping {
             motionTap.endRetyping()
             isRetyping = false
         }
+    }
+
+    private func releaseDragLocked() -> Bool {
+        stopDriving()
+        // Right after a pan the cursor read back has not caught up with it,
+        // and a release there would drag the selection back first.
+        let sincePan = DispatchTime.now().uptimeNanoseconds &- lastPanAt
+        let point = sincePan < PointerWriter.panSettleNanos ? lastDragPoint : location
         guard let event = CGEvent(mouseEventSource: source,
                                   mouseType: .leftMouseUp,
-                                  mouseCursorPosition: location,
+                                  mouseCursorPosition: point,
                                   mouseButton: .left) else { return false }
 
         // A release that claims to be part of a multi-click sequence can be

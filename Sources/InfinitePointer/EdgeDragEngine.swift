@@ -98,7 +98,14 @@ final class EdgeDragEngine {
     private var armPushY: Float =
         EdgeDragEngine.pushThresholdY(aspect: MultitouchBridge.defaultSurfaceAspect)
 
-    // Hot-path state. Only ever touched on the multitouch thread.
+    /// Held for each frame and by the controls below, which run on the main
+    /// thread. Uncontended unless a setting changes mid-frame.
+    private let frameLock = UnfairLock()
+    /// Whether frames should be acted on — one already in flight still
+    /// arrives after the unsubscribe.
+    private var isLive = false
+
+    // Hot-path state. Touched on the multitouch thread, under `frameLock`.
     private var dwellSince: Double = 0
     private var lastFrameTime: Double = 0
     private var carryX: Double = 0
@@ -124,36 +131,61 @@ final class EdgeDragEngine {
     /// first subscriber, so this is also what turns the trackpad on.
     func start() {
         guard token == nil else { return }
+        frameLock.locked {
+            resetPan()
+            contacts.removeAll()
+            isLive = true
+        }
         token = source.subscribe { [weak self] touches, timestamp in
             self?.handle(touches, at: timestamp)
         }
-        aspect = source.surfaceAspect
+        let aspect = source.surfaceAspect
+        frameLock.locked { self.aspect = aspect }
     }
 
     /// Stop completely. If nothing else is listening the source closes the
     /// devices too, so a disabled app genuinely does nothing at all.
     func stop() {
+        frameLock.locked {
+            isLive = false
+            resetPan()
+        }
         if let token { source.unsubscribe(token) }
         token = nil
-        resetPan()
     }
 
     /// Called after the source re-enumerates: a different trackpad may now be
     /// driving, with a different shape.
     func refreshDevice() {
         guard token != nil else { return }
-        aspect = source.surfaceAspect
-        resetPan()
+        let aspect = source.surfaceAspect
+        frameLock.locked {
+            self.aspect = aspect
+            resetPan()
+            // The new device numbers its contacts afresh.
+            contacts.removeAll()
+        }
     }
 
     func refreshSettings() {
-        maxSpeed = settings.speed.maxPointsPerSecond
-        margin = settings.edgeSensitivity.margin
+        let speed = settings.speed.maxPointsPerSecond
+        let margin = settings.edgeSensitivity.margin
+        frameLock.locked {
+            maxSpeed = speed
+            self.margin = margin
+        }
     }
 
     // MARK: Frame handling
 
     private func handle(_ touches: [Touch], at timestamp: Double) {
+        frameLock.locked {
+            guard isLive else { return }
+            handleLocked(touches, at: timestamp)
+        }
+    }
+
+    private func handleLocked(_ touches: [Touch], at timestamp: Double) {
         var dt = timestamp - lastFrameTime
         lastFrameTime = timestamp
         if dt < K.minDeltaTime || dt > K.maxDeltaTime { dt = K.nominalDeltaTime }

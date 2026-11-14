@@ -1,4 +1,5 @@
 import Foundation
+import IOKit
 
 /// A single finger contact on the trackpad surface.
 struct Touch {
@@ -39,6 +40,7 @@ final class MultitouchBridge {
     private typealias FnStop        = @convention(c) (MTDeviceRef) -> Int32
     private typealias FnBool        = @convention(c) (MTDeviceRef) -> Bool
     private typealias FnDimensions  = @convention(c) (MTDeviceRef, UnsafeMutablePointer<Int32>, UnsafeMutablePointer<Int32>) -> Int32
+    private typealias FnDeviceID    = @convention(c) (MTDeviceRef, UnsafeMutablePointer<UInt64>) -> Int32
 
     // MARK: MTTouch layout (C rules, stride 96 bytes)
 
@@ -63,6 +65,7 @@ final class MultitouchBridge {
     private let deviceStop: FnStop?
     private let isBuiltIn: FnBool?
     private let surfaceDimensions: FnDimensions?
+    private let deviceID: FnDeviceID?
 
     private var devices: [MTDeviceRef] = []
     private(set) var isRunning = false
@@ -81,7 +84,11 @@ final class MultitouchBridge {
     /// Called on the multitouch thread (~125 Hz while any finger is in
     /// contact, plus a final empty frame once the last one lifts).
     /// Must be fast and must not block.
-    static var frameHandler: (([Touch], Double) -> Void)?
+    ///
+    /// The first argument says which device the frame came from. With more
+    /// than one device open their frames arrive through this one callback,
+    /// interleaved, and an empty frame from one says nothing about the other.
+    static var frameHandler: ((Int, [Touch], Double) -> Void)?
 
     // MARK: Lifecycle
 
@@ -106,11 +113,12 @@ final class MultitouchBridge {
         deviceStop    = required("MTDeviceStop", FnStop.self)
         isBuiltIn     = required("MTDeviceIsBuiltIn", FnBool.self)
         surfaceDimensions = required("MTDeviceGetSensorSurfaceDimensions", FnDimensions.self)
+        deviceID      = required("MTDeviceGetDeviceID", FnDeviceID.self)
     }
 
     /// The C trampoline. Cannot capture context, so it routes through the static
     /// `frameHandler`.
-    private static let trampoline: FnCallback = { _, data, count, timestamp, _ in
+    private static let trampoline: FnCallback = { device, data, count, timestamp, _ in
         guard let handler = MultitouchBridge.frameHandler else { return 0 }
 
         // An empty frame is not noise to be filtered out — it is the report
@@ -132,7 +140,7 @@ final class MultitouchBridge {
                 ))
             }
         }
-        handler(touches, timestamp)
+        handler(Int(bitPattern: device), touches, timestamp)
         return 0
     }
 
@@ -140,6 +148,9 @@ final class MultitouchBridge {
     @discardableResult
     func start() -> Bool {
         guard !isRunning else { return true }
+        // The list is created +1 and deliberately never released: it is what
+        // keeps the device references below alive, and they are used for as
+        // long as the devices stay open. One small list per restart.
         guard let raw = createList() else { return false }
         let list = unsafeBitCast(raw, to: CFArray.self)
 
@@ -154,14 +165,35 @@ final class MultitouchBridge {
         // laptop the built-in trackpad is always the one we want, so if any
         // built-in device exists, drive only those. On a desktop with just an
         // external Magic Trackpad, fall back to everything available.
+        //
+        // That fallback must still leave mice out. A Magic Mouse's surface is
+        // where the clicking finger rests, so its rim would start pans during
+        // an ordinary click-drag. The framework does not say what a device is,
+        // but the I/O registry names it, keyed by the same ID.
+        var usedBuiltIns = false
         if let isBuiltIn {
             let builtIns = candidates.filter { isBuiltIn($0) }
-            if !builtIns.isEmpty { candidates = builtIns }
+            if !builtIns.isEmpty { candidates = builtIns; usedBuiltIns = true }
+        }
+        if !usedBuiltIns, let deviceID {
+            let mice = MultitouchBridge.mouseIDs()
+            if !mice.isEmpty {
+                candidates.removeAll { device in
+                    var id: UInt64 = 0
+                    return deviceID(device, &id) == 0 && mice.contains(id)
+                }
+            }
         }
 
         for device in candidates {
             register(device, MultitouchBridge.trampoline)
-            guard deviceStart(device, 0) == 0 else { continue }
+            guard deviceStart(device, 0) == 0 else {
+                // Otherwise the callback stays attached to a device that is
+                // never stopped, and a later restart attaches it a second time
+                // — every frame from it then arrives twice.
+                unregister?(device, MultitouchBridge.trampoline)
+                continue
+            }
             devices.append(device)
         }
 
@@ -193,6 +225,27 @@ final class MultitouchBridge {
         }
         devices.removeAll()
         isRunning = false
+    }
+
+    /// Multitouch IDs of every device the I/O registry names as a mouse.
+    private static func mouseIDs() -> Set<UInt64> {
+        var ids = Set<UInt64>()
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault,
+                                           IOServiceMatching("AppleMultitouchDevice"),
+                                           &iterator) == KERN_SUCCESS else { return ids }
+        defer { IOObjectRelease(iterator) }
+        while case let service = IOIteratorNext(iterator), service != 0 {
+            defer { IOObjectRelease(service) }
+            guard let product = IORegistryEntryCreateCFProperty(
+                      service, "Product" as CFString, nil, 0)?.takeRetainedValue() as? String,
+                  product.localizedCaseInsensitiveContains("mouse"),
+                  let id = IORegistryEntryCreateCFProperty(
+                      service, "Multitouch ID" as CFString, nil, 0)?.takeRetainedValue() as? NSNumber
+            else { continue }
+            ids.insert(id.uint64Value)
+        }
+        return ids
     }
 
     /// Multitouch callbacks silently die across system sleep and when a trackpad

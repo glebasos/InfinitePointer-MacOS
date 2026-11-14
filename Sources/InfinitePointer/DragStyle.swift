@@ -38,13 +38,18 @@ enum DragStyle: Equatable {
 
     /// Read live rather than cached at launch: the user can change this in
     /// System Settings while the app is running, and there is no notification
-    /// for it. Called once per drag, so the cost is irrelevant.
+    /// for it. Called when the menu opens and at most once a second at the
+    /// start of a touch, always on the main thread, so the cost is irrelevant.
     static func current() -> DragStyle {
         var dragging = false
         var dragLock = false
         var threeFinger = false
 
         for domain in domains {
+            // The trackpad daemon writes these; without a synchronize we would
+            // keep serving whatever was cached when this process first looked.
+            // Once per domain, not once per key.
+            CFPreferencesAppSynchronize(domain as CFString)
             dragging    = dragging    || flag("Dragging", in: domain)
             dragLock    = dragLock    || flag("DragLock", in: domain)
             threeFinger = threeFinger || flag("TrackpadThreeFingerDrag", in: domain)
@@ -68,9 +73,6 @@ enum DragStyle: Equatable {
     }
 
     private static func flag(_ key: String, in domain: String) -> Bool {
-        // The trackpad daemon writes these; without a synchronize we would keep
-        // serving whatever was cached when this process first looked.
-        CFPreferencesAppSynchronize(domain as CFString)
         guard let value = CFPreferencesCopyAppValue(key as CFString, domain as CFString) else {
             return false
         }
