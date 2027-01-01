@@ -103,8 +103,10 @@ final class TapDragEngine {
         case spent
     }
 
-    private let source: TrackpadSource
-    private let writer: PointerWriter
+    private let source: FrameSource
+    private let writer: DragOutput
+    private let buttonIsDown: () -> Bool
+    private let systemStyle: () -> DragStyle
     private let settings: Settings
     private var token: TrackpadSource.Token?
 
@@ -161,7 +163,11 @@ final class TapDragEngine {
 
     var isRunning: Bool { token != nil }
 
-    init(settings: Settings, source: TrackpadSource, writer: PointerWriter) {
+    init(settings: Settings, source: FrameSource, writer: DragOutput,
+         buttonIsDown: @escaping () -> Bool = leftButtonIsDown,
+         systemStyle: @escaping () -> DragStyle = DragStyle.current) {
+        self.buttonIsDown = buttonIsDown
+        self.systemStyle = systemStyle
         self.settings = settings
         self.source = source
         self.writer = writer
@@ -207,6 +213,11 @@ final class TapDragEngine {
     private func cancelLocked() {
         if case .dragging = phase { endDrag() }
         phase = .idle
+        // The frame that would have cleared these may never come, and a stale
+        // "several fingers" would disqualify the first tap afterwards.
+        sawMultipleContacts = false
+        lastContacts = 0
+        buttonDownSince = 0
     }
 
     /// Re-read the configuration. Cheap, and worth doing whenever the user is
@@ -215,13 +226,13 @@ final class TapDragEngine {
     /// Includes the drag window, which nothing in the menu writes any more: a
     /// hand-edited `defaults write` is now the only way it changes, and picking
     /// it up on the next menu open beats making someone relaunch the app.
-    func refresh(style: DragStyle = DragStyle.current()) {
+    func refresh(style: DragStyle? = nil) {
         refreshStyle(style)
         refreshSettings()
     }
 
-    private func refreshStyle(_ style: DragStyle = DragStyle.current()) {
-        let off = style == .unused
+    private func refreshStyle(_ style: DragStyle? = nil) {
+        let off = (style ?? systemStyle()) == .unused
         let changed = lock.locked { () -> Bool in
             let was = systemDraggingIsOff
             systemDraggingIsOff = off
@@ -284,7 +295,7 @@ final class TapDragEngine {
             // would report drag motion with no button down, and the release
             // on lift would be a stray second one.
             if timestamp - phaseSince > K.pressSettle,
-               !CGEventSource.buttonState(.combinedSessionState, button: .left) {
+               !buttonIsDown() {
                 Trace.drag.debug("drag abandoned — button released elsewhere")
                 writer.abandonDrag()
                 buttonDownSince = 0
@@ -305,10 +316,12 @@ final class TapDragEngine {
 
         // Someone else's button press outranks this — but only once it has
         // lasted long enough to be a real one. See `foreignClickHold`.
-        if CGEventSource.buttonState(.combinedSessionState, button: .left) {
+        if buttonIsDown() {
             if buttonDownSince == 0 { buttonDownSince = timestamp }
             if timestamp - buttonDownSince > K.foreignClickHold {
-                phase = .idle
+                // The button usually comes up a few frames before the finger
+                // does, and those few frames would pass for an opening tap.
+                phase = count == 0 ? .idle : .spent
                 return
             }
         } else {
@@ -377,7 +390,9 @@ final class TapDragEngine {
                 beginDrag(at: timestamp)
             } else {
                 logOpening("abandoned, read as a pointer sweep", at: timestamp)
-                phase = .idle
+                // Not idle: what is left of a short sweep looks like a tap,
+                // and would arm a drag for the next touch.
+                phase = .spent
             }
 
         case .dragging, .spent:

@@ -61,7 +61,7 @@ With **Use trackpad for dragging** switched off in
 System Settings ▸ Accessibility ▸ Pointer Control ▸ Trackpad Options, the same
 contact stream that drives edge continuation is watched for tap → gap → hold:
 
-- a contact under 0.30 s that travels less than 4% of the pad is the opening tap
+- a contact under 0.30 s that travels less than 3% of the pad is the opening tap
 - a new contact within the **drag window** of that tap becoming the hold
   (250 ms)
 - the hold becomes a drag once it has lasted 0.18 s — long enough that a quick
@@ -95,6 +95,10 @@ two-finger scroll, so its tail — one finger remaining for a frame or two, then
 gone — is indistinguishable from a short stationary tap by duration and travel
 alone. Without that rule, scrolling and then moving the pointer starts a drag,
 which in text or a terminal shows up as a selection you never asked for.
+
+For the same reason, a contact that has been turned down — the pointer sweep
+above, or a physical click — stays turned down until the pad is empty. What is
+left of it is often short and still enough to pass for a tap of its own.
 
 **The finger's own motion is never reimplemented.** macOS still moves the
 cursor, with its own acceleration; what the app adds is the drag semantics over
@@ -168,11 +172,20 @@ everything else if macOS's dragging is switched back on: the app re-reads that
 preference whenever a touch sequence begins, at most once a second, and stands
 down. The menu says which of the two is in charge.
 
-Measured: **0.0% CPU idle, 11 MB memory footprint, 257 KB binary.**
+Measured on 1.0: **0.0% CPU idle, 11 MB memory footprint.**
+
+## Which trackpad
+
+All of them: the built-in one and any Magic Trackpad, including one that connects
+later. Only one drives at a time, whichever was touched first, until it is clear
+again. A Magic Mouse also reports as a multitouch device and is left out.
+
+The app lets go of everything when the Mac sleeps, when another user switches in,
+and when it is told to quit, so a drag in progress cannot leave the button held.
 
 ## Requirements
 
-- macOS 13+ (developed and verified on macOS 26.6, Apple Silicon)
+- macOS 13+ (gestures measured on macOS 26.6, Apple Silicon)
 - **Accessibility permission** — required to post events at all: to move the
   pointer, to press and release the button, and to run the tap that relabels
   motion as dragging. The app prompts on first launch; the menu shows a warning
@@ -189,7 +202,9 @@ make install        # build, bundle, ad-hoc sign, copy to /Applications
 open /Applications/InfinitePointer.app
 ```
 
-Other targets: `make bundle` (build without installing), `make run`,
+Other targets: `make test` (the gesture rules, played against a fake trackpad —
+safe to run while the app is running), `make bundle` (build without installing),
+`make run`, `make icon` (redraw the icon from `Resources/make-icon.swift`),
 `make dmg` / `make dist` (universal, shareable build — see below),
 `make uninstall`, `make spike` (build the calibration tools), `make clean`.
 
@@ -199,14 +214,16 @@ Other targets: `make bundle` (build without installing), `make run`,
 make dmg
 ```
 
-Produces `dist/InfinitePointer-1.0.dmg` — the app, an `/Applications` alias to
+Runs the tests, then produces `dist/InfinitePointer-<version>.dmg` — the app, an `/Applications` alias to
 drag it onto, and a `Read Me First.txt` carrying the instructions below. They
 live *inside* the image on purpose: a covering email is the part that gets lost,
 and every recipient hits the Gatekeeper refusal.
 
-`make dist` builds the same app as `dist/InfinitePointer.zip` instead. Both wrap
-`make dist-app`, and the version in the disk image's name and volume label comes
-from `CFBundleShortVersionString` in `Resources/Info.plist`.
+`make dist` builds the same app as a `.zip` instead. Both wrap `make dist-app`,
+print a SHA-256 to publish next to the download, and leave earlier versions in
+`dist/` alone. The version comes from `CFBundleShortVersionString` in
+`Resources/Info.plist`; for a release, raise it and `CFBundleVersion`, and add
+the changes to `CHANGELOG.md`.
 
 The app in either is universal (arm64 + x86_64) and signed
 **ad-hoc**, not with the local certificate. That distinction is the whole point:

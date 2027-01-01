@@ -7,9 +7,15 @@ BUILDDIR := .build/release
 DEST     := /Applications
 DISTDIR  := dist
 STAGE    := $(DISTDIR)/stage
+# Kept apart from $(BUNDLE): that one carries the local certificate, and an
+# ad-hoc copy in its place would cost the Accessibility grant on the next run.
+DISTAPP  := $(STAGE)/$(BUNDLE)
 VERSION  := $(shell /usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" Resources/Info.plist)
-ARM_BIN  := .build/arm64-apple-macosx/release/$(APP)
-X86_BIN  := .build/x86_64-apple-macosx/release/$(APP)
+# Through the `release` link, which every SwiftPM keeps pointing at what it just
+# built. The folder behind it moves between versions, and a path into the old one
+# goes on finding the old binary.
+ARM_BIN  := .build/dist-arm64/release/$(APP)
+X86_BIN  := .build/dist-x86_64/release/$(APP)
 # Signing identity. Defaults to the self-signed certificate created by
 # ./setup-signing.sh if it exists, falling back to ad-hoc.
 #
@@ -20,20 +26,32 @@ X86_BIN  := .build/x86_64-apple-macosx/release/$(APP)
 CERT_CN  := InfinitePointer Code Signing
 SIGN_ID  ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep -qF "$(CERT_CN)" && echo "$(CERT_CN)" || echo "-")
 
-.PHONY: all build bundle sign install uninstall run clean spike dist-app dist dmg
+.PHONY: all build test bundle sign icon install uninstall run clean spike dist-app dist-arm64 dist-x86_64 dist dmg
 
 all: bundle
 
 build:
 	swift build -c release
 
+# Plays recorded-style frames through the gesture rules. Opens no trackpad and
+# posts no events, so it is safe to run while the app itself is running.
+test:
+	swift test
+
 bundle: build
 	rm -rf $(BUNDLE)
 	mkdir -p $(BUNDLE)/Contents/MacOS $(BUNDLE)/Contents/Resources
 	cp $(BUILDDIR)/$(APP) $(BUNDLE)/Contents/MacOS/$(APP)
 	cp Resources/Info.plist $(BUNDLE)/Contents/Info.plist
+	cp Resources/AppIcon.icns $(BUNDLE)/Contents/Resources/
 	printf 'APPL????' > $(BUNDLE)/Contents/PkgInfo
 	$(MAKE) sign
+
+# Redraw the icon after editing make-icon.swift. The .icns is tracked, so an
+# ordinary build never needs this.
+icon:
+	swift Resources/make-icon.swift .build/AppIcon.iconset
+	iconutil -c icns -o Resources/AppIcon.icns .build/AppIcon.iconset
 
 sign:
 	codesign --force --sign "$(SIGN_ID)" --options runtime --timestamp=none $(BUNDLE) 2>/dev/null \
@@ -66,23 +84,33 @@ run: bundle
 #
 # Universal, because `swift build --arch` needs full Xcode but two --triple
 # builds and lipo do not.
+#
+# Separate build folders, so that the two and the tests can run side by side:
+# SwiftPM locks the folder it is working in.
 dist-app:
-	swift build -c release --triple arm64-apple-macosx13.0
-	swift build -c release --triple x86_64-apple-macosx13.0
-	rm -rf $(BUNDLE) $(DISTDIR)
-	mkdir -p $(BUNDLE)/Contents/MacOS $(BUNDLE)/Contents/Resources $(DISTDIR)
-	lipo -create -output $(BUNDLE)/Contents/MacOS/$(APP) $(ARM_BIN) $(X86_BIN)
-	cp Resources/Info.plist $(BUNDLE)/Contents/Info.plist
-	printf 'APPL????' > $(BUNDLE)/Contents/PkgInfo
-	codesign --force --sign - --options runtime $(BUNDLE)
-	@lipo -info $(BUNDLE)/Contents/MacOS/$(APP)
-	@codesign -dv $(BUNDLE) 2>&1 | grep -E 'Signature|Format'
+	$(MAKE) -j3 test dist-arm64 dist-x86_64
+	rm -rf $(STAGE)
+	mkdir -p $(DISTAPP)/Contents/MacOS $(DISTAPP)/Contents/Resources
+	lipo -create -output $(DISTAPP)/Contents/MacOS/$(APP) $(ARM_BIN) $(X86_BIN)
+	cp Resources/Info.plist $(DISTAPP)/Contents/Info.plist
+	cp Resources/AppIcon.icns $(DISTAPP)/Contents/Resources/
+	printf 'APPL????' > $(DISTAPP)/Contents/PkgInfo
+	codesign --force --sign - --options runtime $(DISTAPP)
+	codesign --verify --strict $(DISTAPP)
+	@lipo -archs $(DISTAPP)/Contents/MacOS/$(APP) | grep -qw arm64
+	@lipo -archs $(DISTAPP)/Contents/MacOS/$(APP) | grep -qw x86_64
+
+dist-arm64 dist-x86_64: dist-%:
+	swift build -c release --triple $*-apple-macosx13.0 --scratch-path .build/dist-$*
 
 # A zip to hand to somebody else.
 dist: dist-app
-	ditto -c -k --keepParent $(BUNDLE) $(DISTDIR)/$(APP).zip
+	rm -f "$(DISTDIR)/$(APP)-$(VERSION).zip"
+	ditto -c -k --keepParent $(DISTAPP) "$(DISTDIR)/$(APP)-$(VERSION).zip"
+	rm -rf $(STAGE)
 	@echo
-	@echo "ready to send: $(DISTDIR)/$(APP).zip"
+	@echo "ready to send:"
+	@shasum -a 256 "$(DISTDIR)/$(APP)-$(VERSION).zip"
 
 # The same build as a disk image: mount, drag onto the Applications alias, done.
 #
@@ -91,16 +119,15 @@ dist: dist-app
 # Developer ID certificate the app cannot be notarised, so every recipient sees
 # the unidentified-developer refusal on first launch and needs the way past it.
 dmg: dist-app
-	rm -rf $(STAGE)
-	mkdir -p $(STAGE)
-	cp -R $(BUNDLE) $(STAGE)/
 	ln -s /Applications $(STAGE)/Applications
 	cp Resources/dmg-readme.txt "$(STAGE)/Read Me First.txt"
 	hdiutil create -volname "$(APP) $(VERSION)" -srcfolder $(STAGE) \
 		-ov -format UDZO -quiet "$(DISTDIR)/$(APP)-$(VERSION).dmg"
+	hdiutil verify -quiet "$(DISTDIR)/$(APP)-$(VERSION).dmg"
 	rm -rf $(STAGE)
 	@echo
-	@echo "ready to send: $(DISTDIR)/$(APP)-$(VERSION).dmg"
+	@echo "ready to send:"
+	@shasum -a 256 "$(DISTDIR)/$(APP)-$(VERSION).dmg"
 
 spike:
 	swiftc -O spike/mtspike.swift  -o spike/mtspike

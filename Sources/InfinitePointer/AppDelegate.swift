@@ -14,6 +14,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// normal wake posts two or three notifications in quick succession, and
     /// each used to schedule its own re-enumeration.
     private var pendingRestart: DispatchWorkItem?
+    private var signalSources: [DispatchSourceSignal] = []
+    /// False while another user is at the machine. The trackpad still reports
+    /// to this process then, and their gestures are not ours to act on.
+    private var sessionIsActive = true
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Two copies — the installed app and a dev build, say — would each
@@ -48,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.edgeDrag?.refreshSettings()
             self?.tapDrag?.refreshSettings()
         }
+        statusItem.trackpadIsMissing = { [weak source] in !(source?.isRunning ?? true) }
         statusItem.onMenuWillOpen = { [weak self] style in
             self?.tapDrag?.refresh(style: style)
         }
@@ -59,8 +64,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                     name: NSWorkspace.didWakeNotification, object: nil)
         workspaceCenter.addObserver(self, selector: #selector(handleWake),
                                     name: NSWorkspace.screensDidWakeNotification, object: nil)
-        workspaceCenter.addObserver(self, selector: #selector(handleWake),
+        workspaceCenter.addObserver(self, selector: #selector(handleSleep),
+                                    name: NSWorkspace.willSleepNotification, object: nil)
+        workspaceCenter.addObserver(self, selector: #selector(sessionBecameActive),
                                     name: NSWorkspace.sessionDidBecomeActiveNotification, object: nil)
+        workspaceCenter.addObserver(self, selector: #selector(sessionResignedActive),
+                                    name: NSWorkspace.sessionDidResignActiveNotification, object: nil)
+        quitCleanlyOnSignals()
 
         let watcher = DeviceWatcher()
         watcher.onChange = { [weak self] in self?.scheduleRestart(after: 1.0) }
@@ -88,18 +98,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         scheduleRestart(after: 1.5)
     }
 
+    /// The lift is not reported to a sleeping app, so a drag still running here
+    /// would hold the button down until the next touch after waking.
+    @objc private func handleSleep() {
+        tapDrag?.reset()
+    }
+
+    @objc private func sessionResignedActive() {
+        sessionIsActive = false
+        pendingRestart?.cancel()
+        pendingRestart = nil
+        tapDrag?.reset()
+        source?.suspend()
+    }
+
+    @objc private func sessionBecameActive() {
+        sessionIsActive = true
+        handleWake()
+    }
+
+    /// `kill`, `pkill` and `make install` end a process without asking it, and
+    /// ending in the middle of a drag leaves the mouse button held down.
+    private func quitCleanlyOnSignals() {
+        for number in [SIGTERM, SIGINT, SIGHUP] {
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+            source.setEventHandler { NSApp.terminate(nil) }
+            source.resume()
+            signalSources.append(source)
+        }
+    }
+
     /// Let the last notification of a burst be the one that re-enumerates.
     private func scheduleRestart(after delay: TimeInterval) {
         pendingRestart?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
+            guard let self, self.sessionIsActive else { return }
             self.pendingRestart = nil
             // Re-enumerating can swallow the frame that reports a lift, and
             // a drag waiting for it would hold the button down until the
             // next touch. A drag that survives a restart is not worth that.
             self.tapDrag?.reset()
             self.source?.restart()
-            self.edgeDrag?.refreshDevice()
+            self.edgeDrag?.reset()
             self.tapDrag?.refresh()
         }
         pendingRestart = work

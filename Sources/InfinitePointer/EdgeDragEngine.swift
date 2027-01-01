@@ -81,15 +81,16 @@ final class EdgeDragEngine {
         var anchorInsetY: Float
     }
 
-    private let source: TrackpadSource
-    private let writer: PointerWriter
+    private let source: FrameSource
+    private let writer: DragOutput
+    private let buttonIsDown: () -> Bool
     private let settings: Settings
     private var token: TrackpadSource.Token?
 
     /// Cached from settings so the hot path never touches UserDefaults.
     private var maxSpeed: Double = Settings.Speed.normal.maxPointsPerSecond
     private var margin: Float = Settings.EdgeSensitivity.normal.margin
-    /// Cached from the device for the same reason.
+    /// Shape of the pad being touched, read once per touch sequence.
     private var aspect: Double = MultitouchBridge.defaultSurfaceAspect {
         didSet { armPushY = EdgeDragEngine.pushThresholdY(aspect: aspect) }
     }
@@ -118,7 +119,9 @@ final class EdgeDragEngine {
 
     var isRunning: Bool { token != nil }
 
-    init(settings: Settings, source: TrackpadSource, writer: PointerWriter) {
+    init(settings: Settings, source: FrameSource, writer: DragOutput,
+         buttonIsDown: @escaping () -> Bool = leftButtonIsDown) {
+        self.buttonIsDown = buttonIsDown
         self.settings = settings
         self.source = source
         self.writer = writer
@@ -139,8 +142,6 @@ final class EdgeDragEngine {
         token = source.subscribe { [weak self] touches, timestamp in
             self?.handle(touches, at: timestamp)
         }
-        let aspect = source.surfaceAspect
-        frameLock.locked { self.aspect = aspect }
     }
 
     /// Stop completely. If nothing else is listening the source closes the
@@ -154,15 +155,11 @@ final class EdgeDragEngine {
         token = nil
     }
 
-    /// Called after the source re-enumerates: a different trackpad may now be
-    /// driving, with a different shape.
-    func refreshDevice() {
-        guard token != nil else { return }
-        let aspect = source.surfaceAspect
+    /// Called after the source re-enumerates: a new device numbers its
+    /// contacts afresh, so nothing remembered about the old ones applies.
+    func reset() {
         frameLock.locked {
-            self.aspect = aspect
             resetPan()
-            // The new device numbers its contacts afresh.
             contacts.removeAll()
         }
     }
@@ -190,6 +187,12 @@ final class EdgeDragEngine {
         lastFrameTime = timestamp
         if dt < K.minDeltaTime || dt > K.maxDeltaTime { dt = K.nominalDeltaTime }
 
+        // A new touch sequence may be on a different pad from the last one.
+        if contacts.isEmpty, !touches.isEmpty {
+            let current = source.surfaceAspect
+            if current != aspect { aspect = current }
+        }
+
         // Unconditional, and deliberately ahead of every gate: the motion worth
         // remembering happens well before a finger is anywhere near an edge.
         trackContacts(touches, dt: dt)
@@ -197,7 +200,7 @@ final class EdgeDragEngine {
         // Gate 1: is a drag actually in progress? Verified to be true for
         // ordinary click-drags *and* three-finger drags, and it costs nothing —
         // no event tap, no Input Monitoring permission.
-        guard CGEventSource.buttonState(.combinedSessionState, button: .left) else {
+        guard buttonIsDown() else {
             resetPan()
             return
         }

@@ -46,8 +46,8 @@ final class MotionTap {
     /// between a release and the tap actually going quiet: an event already in
     /// flight must not become a drag after the button is up.
     private var retyping = false
-    /// Written on the tap's thread during `install()`, read by `start()` once
-    /// the semaphore has published it.
+    /// Written during `install()` and `discard()`, read on both threads, so
+    /// behind the lock like the flag.
     private var tap: CFMachPort?
 
     init(signature: Int64) {
@@ -61,17 +61,28 @@ final class MotionTap {
     /// who never drags never gets a thread, and so that granting Accessibility
     /// after launch is picked up on the next drag instead of the next launch.
     func beginRetyping() -> Bool {
-        guard start(), let tap else { return false }
-        lock.locked { retyping = true }
-        CGEvent.tapEnable(tap: tap, enable: true)
-        return true
+        // Twice at most. A tap made under an Accessibility grant that has since
+        // been withdrawn stays dead after the grant comes back, and looks the
+        // same as a live one until it is asked to switch on.
+        for _ in 0..<2 {
+            guard let tap = start() else { break }
+            lock.locked { retyping = true }
+            CGEvent.tapEnable(tap: tap, enable: true)
+            if CGEvent.tapIsEnabled(tap: tap) { return true }
+            Trace.drag.debug("motion tap is dead — making a new one")
+            discard()
+        }
+        return false
     }
 
     /// Stop retyping, and take the tap back out of the system's event path.
     /// The flag is cleared first: disabling is not instant, and an event
     /// already on its way must not come out the far side as a drag.
     func endRetyping() {
-        lock.locked { retyping = false }
+        let tap = lock.locked { () -> CFMachPort? in
+            retyping = false
+            return self.tap
+        }
         guard let tap else { return }
         CGEvent.tapEnable(tap: tap, enable: false)
     }
@@ -80,15 +91,15 @@ final class MotionTap {
 
     /// Idempotent. Retried on each drag while it keeps failing, since the only
     /// realistic reason to fail is an Accessibility grant that has not arrived.
-    private func start() -> Bool {
-        if tap != nil { return true }
+    private func start() -> CFMachPort? {
+        if let tap = lock.locked({ tap }) { return tap }
 
         let ready = DispatchSemaphore(value: 0)
         let thread = Thread { [weak self] in
             guard let self else { ready.signal(); return }
             self.install()
             ready.signal()
-            // Parked here for the life of the process, waking only to hand an
+            // Parked here for as long as the tap lives, waking only to hand an
             // event straight back. There is no timer and nothing polls.
             CFRunLoopRun()
         }
@@ -97,9 +108,18 @@ final class MotionTap {
         // behind, the whole system's cursor waits behind too.
         thread.qualityOfService = .userInteractive
         thread.start()
-        // Also the barrier that publishes `tap` to this thread.
         ready.wait()
-        return tap != nil
+        return lock.locked { tap }
+    }
+
+    /// Invalidating the port also removes it from its thread's run loop, which
+    /// then has nothing left to wait for and lets the thread finish.
+    private func discard() {
+        let dead = lock.locked { () -> CFMachPort? in
+            defer { tap = nil; retyping = false }
+            return tap
+        }
+        if let dead { CFMachPortInvalidate(dead) }
     }
 
     /// Runs on the tap's own thread, which must be the one running its run loop.
@@ -130,7 +150,7 @@ final class MotionTap {
         // again after, so the app is not in the path of every mouse movement
         // on the system for the sake of the occasional drag.
         CGEvent.tapEnable(tap: port, enable: false)
-        tap = port
+        lock.locked { tap = port }
     }
 
     /// Runs on the tap's thread, in the pointer's path. Every mouse movement
@@ -154,7 +174,7 @@ final class MotionTap {
             // The window server switches a tap off if it ever takes too long,
             // and again whenever the user does something drastic. Neither is
             // a reason to stop dragging.
-            if let tap, lock.locked({ retyping }) {
+            if let tap = lock.locked({ retyping ? tap : nil }) {
                 Trace.drag.debug("motion tap disabled by the system — re-enabling")
                 CGEvent.tapEnable(tap: tap, enable: true)
             }

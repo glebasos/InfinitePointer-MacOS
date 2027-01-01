@@ -16,6 +16,14 @@ struct Touch {
 
     /// State 4 == fully touching. Other states are make/break/hover transitions.
     var isTouching: Bool { state == 4 }
+
+    /// Whether this could be a real contact at all. The memory layout it is read
+    /// from is private and undocumented: if a macOS update shifts it, the values
+    /// turn to garbage, and garbage must not press buttons or move the pointer.
+    var isPlausible: Bool {
+        let range: ClosedRange<Float> = -0.5...1.5
+        return range.contains(x) && range.contains(y) && size.isFinite && size >= 0
+    }
 }
 
 /// Thin `dlopen` shim over the private MultitouchSupport framework.
@@ -70,11 +78,14 @@ final class MultitouchBridge {
     private var devices: [MTDeviceRef] = []
     private(set) var isRunning = false
 
-    /// Physical width ÷ height of the trackpad surface. Contact positions are
+    /// Physical width ÷ height of each open device's surface. Contact positions are
     /// normalized to 0…1 on *both* axes, so without this there is no way to
     /// tell how slanted a diagonal finger movement really was: on a pad half as
     /// tall as it is wide, a physical 45° drag reads as 63°.
-    private(set) var surfaceAspect: Double = MultitouchBridge.defaultSurfaceAspect
+    ///
+    /// Keyed by the same value the frame handler is given. A Magic Trackpad is
+    /// noticeably squarer than a built-in pad, so one answer does not fit both.
+    private(set) var surfaceAspects: [Int: Double] = [:]
 
     /// Used when the framework declines to report a size. Every Apple trackpad
     /// is a landscape rectangle in roughly this proportion — a built-in Apple
@@ -129,7 +140,7 @@ final class MultitouchBridge {
             touches.reserveCapacity(Int(count))
             for i in 0..<Int(count) {
                 let p = data.advanced(by: i * MultitouchBridge.touchStride)
-                touches.append(Touch(
+                let touch = Touch(
                     identifier: p.load(fromByteOffset: Off.identifier, as: Int32.self),
                     state:      p.load(fromByteOffset: Off.state,      as: Int32.self),
                     x:          p.load(fromByteOffset: Off.posX,       as: Float.self),
@@ -137,7 +148,8 @@ final class MultitouchBridge {
                     vx:         p.load(fromByteOffset: Off.velX,       as: Float.self),
                     vy:         p.load(fromByteOffset: Off.velY,       as: Float.self),
                     size:       p.load(fromByteOffset: Off.size,       as: Float.self)
-                ))
+                )
+                if touch.isPlausible { touches.append(touch) }
             }
         }
         handler(Int(bitPattern: device), touches, timestamp)
@@ -160,29 +172,23 @@ final class MultitouchBridge {
             candidates.append(UnsafeMutableRawPointer(mutating: ptr))
         }
 
-        // A Magic Mouse also enumerates as a multitouch device, and its surface
-        // edges are meaningless here (you lift and reposition a mouse). On a
-        // laptop the built-in trackpad is always the one we want, so if any
-        // built-in device exists, drive only those. On a desktop with just an
-        // external Magic Trackpad, fall back to everything available.
+        // Every trackpad is driven, built in or not: a laptop on a desk is often
+        // used through a Magic Trackpad. `TrackpadSource` lets only one of them
+        // speak at a time.
         //
-        // That fallback must still leave mice out. A Magic Mouse's surface is
-        // where the clicking finger rests, so its rim would start pans during
-        // an ordinary click-drag. The framework does not say what a device is,
-        // but the I/O registry names it, keyed by the same ID.
-        var usedBuiltIns = false
-        if let isBuiltIn {
-            let builtIns = candidates.filter { isBuiltIn($0) }
-            if !builtIns.isEmpty { candidates = builtIns; usedBuiltIns = true }
-        }
-        if !usedBuiltIns, let deviceID {
-            let mice = MultitouchBridge.mouseIDs()
-            if !mice.isEmpty {
-                candidates.removeAll { device in
-                    var id: UInt64 = 0
-                    return deviceID(device, &id) == 0 && mice.contains(id)
-                }
-            }
+        // A Magic Mouse also enumerates as a multitouch device, and must be left
+        // out. Its surface is where the clicking finger rests, so its rim would
+        // start pans during an ordinary click-drag. The framework does not say
+        // what a device is, but the I/O registry names it, keyed by the same ID
+        // — and failing that, a mouse is taller than it is wide and no trackpad
+        // is. Built-in devices are never doubted.
+        let mice = MultitouchBridge.mouseIDs()
+        candidates.removeAll { device in
+            if isBuiltIn?(device) ?? false { return false }
+            var id: UInt64 = 0
+            if let deviceID, deviceID(device, &id) == 0, mice.contains(id) { return true }
+            if let ratio = surfaceRatio(of: device), ratio < 1 { return true }
+            return false
         }
 
         for device in candidates {
@@ -195,17 +201,10 @@ final class MultitouchBridge {
                 continue
             }
             devices.append(device)
-        }
-
-        surfaceAspect = MultitouchBridge.defaultSurfaceAspect
-        if let surfaceDimensions, let device = devices.first {
-            // Reported in hundredths of a millimetre.
-            var width: Int32 = 0, height: Int32 = 0
-            if surfaceDimensions(device, &width, &height) == 0, width > 0, height > 0 {
-                let ratio = Double(width) / Double(height)
-                // Anything outside the range of a plausible landscape pad means
-                // the signature has drifted and the numbers are garbage.
-                if ratio > 1 && ratio < 3 { surfaceAspect = ratio }
+            // Anything outside the range of a plausible landscape pad means the
+            // signature has drifted and the numbers are garbage.
+            if let ratio = surfaceRatio(of: device), ratio > 1, ratio < 3 {
+                surfaceAspects[Int(bitPattern: device)] = ratio
             }
         }
 
@@ -224,7 +223,18 @@ final class MultitouchBridge {
             // is the cheaper mistake.
         }
         devices.removeAll()
+        surfaceAspects.removeAll()
         isRunning = false
+    }
+
+    /// Width ÷ height as the framework reports it, in hundredths of a
+    /// millimetre, or nil if it will not say.
+    private func surfaceRatio(of device: MTDeviceRef) -> Double? {
+        var width: Int32 = 0, height: Int32 = 0
+        guard let surfaceDimensions,
+              surfaceDimensions(device, &width, &height) == 0,
+              width > 0, height > 0 else { return nil }
+        return Double(width) / Double(height)
     }
 
     /// Multitouch IDs of every device the I/O registry names as a mouse.
@@ -246,13 +256,5 @@ final class MultitouchBridge {
             ids.insert(id.uint64Value)
         }
         return ids
-    }
-
-    /// Multitouch callbacks silently die across system sleep and when a trackpad
-    /// is attached or removed. Full teardown + re-enumeration is the only
-    /// reliable recovery.
-    func restart() {
-        stop()
-        _ = start()
     }
 }

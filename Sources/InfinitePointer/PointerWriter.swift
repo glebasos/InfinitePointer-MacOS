@@ -33,7 +33,7 @@ import CoreGraphics
 /// All geometry here is in CoreGraphics global display space (top-left origin),
 /// which is what `CGDisplayBounds` and `CGEvent.location` already use — so no
 /// AppKit coordinate flipping is needed.
-final class PointerWriter {
+final class PointerWriter: DragOutput {
 
     /// Stamped into every event this app posts. Nothing in the app reads it
     /// back — it is there so an event trace can tell this app's drags apart
@@ -94,24 +94,28 @@ final class PointerWriter {
     /// clamped independently, so sliding along a screen edge still works
     /// (e.g. pushing into a corner keeps the vertical component alive even
     /// after the horizontal one is pinned).
-    private func constrain(_ candidate: CGPoint, from origin: CGPoint) -> CGPoint {
-        let screens = displays
-        guard !screens.isEmpty else { return candidate }
-        if screens.contains(where: { $0.contains(candidate) }) { return candidate }
+    static func constrain(_ candidate: CGPoint, from origin: CGPoint, to screens: [CGRect]) -> CGPoint {
+        func isVisible(_ point: CGPoint) -> Bool { screens.contains { $0.contains(point) } }
+        guard !screens.isEmpty, !isVisible(candidate) else { return candidate }
 
         let current = screens.first(where: { $0.contains(origin) }) ?? screens[0]
-        var result = candidate
-
         let xOnly = CGPoint(x: candidate.x, y: origin.y)
-        if !screens.contains(where: { $0.contains(xOnly) }) {
-            // maxX/maxY are exclusive bounds; 1pt inset keeps the pointer onscreen.
+        let yOnly = CGPoint(x: origin.x, y: candidate.y)
+        var result = candidate
+        // maxX/maxY are exclusive bounds; 1pt inset keeps the pointer onscreen.
+        if !isVisible(xOnly) {
             result.x = min(max(candidate.x, current.minX), current.maxX - 1)
         }
-        let yOnly = CGPoint(x: origin.x, y: candidate.y)
-        if !screens.contains(where: { $0.contains(yOnly) }) {
+        if !isVisible(yOnly) {
             result.y = min(max(candidate.y, current.minY), current.maxY - 1)
         }
-        return result
+        if isVisible(result) { return result }
+
+        // Displays of different sizes leave notches: either axis alone stays on
+        // a screen and the two together do not. Keep the one that moved further.
+        let movedX = abs(candidate.x - origin.x), movedY = abs(candidate.y - origin.y)
+        let choices = movedX >= movedY ? [xOnly, yOnly] : [yOnly, xOnly]
+        return choices.first(where: isVisible) ?? origin
     }
 
     /// Ask for the pointer to be pushed `dx`/`dy` points further this frame.
@@ -151,7 +155,7 @@ final class PointerWriter {
 
         let origin = location
         var target = CGPoint(x: origin.x + dx, y: origin.y + dy)
-        if hasPan { target = constrain(target, from: origin) }
+        if hasPan { target = PointerWriter.constrain(target, from: origin, to: displays) }
 
         // When echoing, the delta is measured from what was last reported, so
         // it describes the whole movement including the part the finger did.

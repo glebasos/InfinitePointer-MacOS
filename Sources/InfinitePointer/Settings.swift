@@ -60,9 +60,10 @@ final class Settings {
         static let dragWindow = "dragWindow"
     }
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         defaults.register(defaults: [
             Key.enabled: true,
             Key.speed: Speed.normal.rawValue,

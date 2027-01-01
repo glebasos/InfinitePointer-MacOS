@@ -16,36 +16,36 @@ import Foundation
 /// devices' contact IDs would be mixed up with each other.
 ///
 /// Only one instance may exist — the callback it installs is global.
-final class TrackpadSource {
+final class TrackpadSource: FrameSource {
 
     typealias Observer = ([Touch], Double) -> Void
 
     struct Token: Equatable {
-        fileprivate let id: Int
+        let id: Int
     }
 
     private let bridge: MultitouchBridge
     private let lock = UnfairLock()
     private var observers: [(id: Int, body: Observer)] = []
     private var nextID = 0
-    /// The device whose frames are being passed on, while one has a touch
-    /// sequence in progress.
-    private var owner: Int?
-    private var ownerLastFrame: UInt64 = 0
-
-    /// How long the owner may go quiet mid-sequence before another device can
-    /// take over. Frames arrive every 8 ms while a finger is down, so this is
-    /// only ever reached by a device that has gone away without reporting clear.
-    private static let ownerTimeoutNanos: UInt64 = 250_000_000
+    private var arbiter = DeviceArbiter()
+    /// Copied from the bridge whenever the devices are opened, because the
+    /// bridge belongs to the main thread and this is read on the frame thread.
+    private var aspects: [Int: Double] = [:]
 
     /// Runs once per frame, after every observer has seen it. For work that has
     /// to happen when all of them have had their say — posting the single drag
     /// event they have jointly decided on. Set once, before starting.
     var afterFrame: (() -> Void)?
 
-    /// Physical width ÷ height of the pad. Only meaningful once started.
-    var surfaceAspect: Double { bridge.surfaceAspect }
+    /// Physical width ÷ height of the pad being touched.
+    var surfaceAspect: Double {
+        lock.locked { arbiter.owner.flatMap { aspects[$0] } }
+            ?? MultitouchBridge.defaultSurfaceAspect
+    }
 
+    /// Whether any trackpad is open. False with listeners attached means there
+    /// is none to open.
     var isRunning: Bool { bridge.isRunning }
 
     init?() {
@@ -68,7 +68,7 @@ final class TrackpadSource {
             observers.append((id: nextID, body: observer))
             return nextID
         }
-        if !bridge.isRunning { bridge.start() }
+        if !bridge.isRunning { open() }
         return Token(id: id)
     }
 
@@ -77,15 +77,29 @@ final class TrackpadSource {
             observers.removeAll { $0.id == token.id }
             return observers.isEmpty
         }
-        if nowIdle { bridge.stop() }
+        if nowIdle { suspend() }
     }
 
     /// Multitouch callbacks die silently across sleep and device changes.
     func restart() {
         let idle = lock.locked { observers.isEmpty }
         guard !idle else { return }
-        bridge.restart()
-        lock.locked { owner = nil }
+        suspend()
+        open()
+    }
+
+    /// Close the devices but keep the listeners, until the next `restart()`.
+    func suspend() {
+        bridge.stop()
+        // After the devices are closed, before any are opened: a new device must
+        // not find the stream still held by one that is gone.
+        lock.locked { arbiter = DeviceArbiter() }
+    }
+
+    private func open() {
+        bridge.start()
+        let aspects = bridge.surfaceAspects
+        lock.locked { self.aspects = aspects }
     }
 
     /// Runs on the multitouch thread. The array copy is a retain, not an
@@ -95,7 +109,7 @@ final class TrackpadSource {
         var snapshot: [(id: Int, body: Observer)] = []
         var handOver = false
         let deliver = lock.locked { () -> Bool in
-            let verdict = claim(device, isClear: touches.isEmpty, now: now)
+            let verdict = arbiter.claim(device, isClear: touches.isEmpty, now: now)
             if verdict != .drop { snapshot = observers }
             handOver = verdict == .handOver
             return verdict != .drop
@@ -112,15 +126,28 @@ final class TrackpadSource {
         }
         afterFrame?()
     }
+}
 
-    private enum Verdict { case drop, deliver, handOver }
+/// Decides which device speaks for the pad. Not thread-safe; the source calls it
+/// with its lock held.
+struct DeviceArbiter {
 
-    /// Decides whether a frame from `device` speaks for the pad. Call with
-    /// the lock held.
-    private func claim(_ device: Int, isClear: Bool, now: UInt64) -> Verdict {
+    enum Verdict { case drop, deliver, handOver }
+
+    /// The device whose frames are being passed on, while one has a touch
+    /// sequence in progress.
+    private(set) var owner: Int?
+    private var ownerLastFrame: UInt64 = 0
+
+    /// How long the owner may go quiet mid-sequence before another device can
+    /// take over. Frames arrive every 8 ms while a finger is down, so this is
+    /// only ever reached by a device that has gone away without reporting clear.
+    static let ownerTimeoutNanos: UInt64 = 250_000_000
+
+    mutating func claim(_ device: Int, isClear: Bool, now: UInt64) -> Verdict {
         var handOver = false
         if let current = owner, current != device {
-            guard now &- ownerLastFrame > TrackpadSource.ownerTimeoutNanos else { return .drop }
+            guard now &- ownerLastFrame > DeviceArbiter.ownerTimeoutNanos else { return .drop }
             // The owner vanished mid-sequence. Its listeners still think a
             // finger is down, so they are told the pad cleared first.
             owner = nil

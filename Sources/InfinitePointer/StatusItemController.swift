@@ -21,7 +21,15 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     /// Set when the multitouch framework could not be loaded, so the menu can
     /// say so plainly instead of the app looking broken.
-    var unsupportedReason: String?
+    var unsupportedReason: String? {
+        didSet { refreshIcon() }
+    }
+
+    /// Asked each time the menu opens: nothing to open looks just like a broken
+    /// app, and on a desktop Mac it only means the trackpad is switched off.
+    var trackpadIsMissing: (() -> Bool)?
+
+    private var anythingIsOn: Bool { settings.isEnabled || settings.handlesDragging }
 
     init(settings: Settings) {
         self.settings = settings
@@ -55,7 +63,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             item.isEnabled = false
             menu.addItem(item)
             menu.addItem(.separator())
-            menu.addItem(quitItem())
+            addFooter(to: menu)
             return
         }
 
@@ -73,8 +81,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         // This one only works while macOS's own dragging is off, and that is
         // configured elsewhere — so say plainly which of the two is in charge
-        // rather than leaving a switched-on feature looking broken.
-        if settings.handlesDragging {
+        // rather than leaving a switched-on feature looking broken. Without
+        // Accessibility neither is, and the warning below says so.
+        let isTrusted = AXIsProcessTrusted()
+        if settings.handlesDragging, isTrusted || style != .unused {
             let status = NSMenuItem(
                 title: style == .unused
                     ? "Active — tap, then hold to drag"
@@ -93,7 +103,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         // Accessibility is what lets the app move the pointer. Without it the
         // app runs but silently does nothing, so surface it prominently.
-        if !AXIsProcessTrusted() {
+        if !isTrusted {
             menu.addItem(.separator())
             let warning = NSMenuItem(title: "⚠︎  Needs Accessibility permission", action: nil, keyEquivalent: "")
             warning.isEnabled = false
@@ -102,6 +112,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                                  action: #selector(openAccessibilitySettings), keyEquivalent: "")
             fix.target = self
             menu.addItem(fix)
+        }
+
+        if anythingIsOn, trackpadIsMissing?() ?? false {
+            menu.addItem(.separator())
+            menu.addItem(NSMenuItem(title: "⚠︎  No trackpad found", action: nil, keyEquivalent: ""))
         }
 
         menu.addItem(.separator())
@@ -127,6 +142,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(login)
 
         menu.addItem(.separator())
+        addFooter(to: menu)
+    }
+
+    private func addFooter(to menu: NSMenu) {
+        let about = NSMenuItem(title: "About InfinitePointer", action: #selector(showAbout), keyEquivalent: "")
+        about.target = self
+        menu.addItem(about)
         menu.addItem(quitItem())
     }
 
@@ -184,6 +206,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             let alert = NSAlert()
             alert.messageText = "Could not \(target ? "enable" : "disable") Launch at Login"
             alert.informativeText = error + "\n\nThis usually means the app is not in /Applications."
+            // A menu bar app is never the active one, and its alert would open
+            // behind whatever is.
+            NSApp.activate(ignoringOtherApps: true)
             alert.runModal()
         }
     }
@@ -199,6 +224,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         NSWorkspace.shared.open(url)
     }
 
+    /// The standard panel: icon, name and version, straight from Info.plist.
+    @objc private func showAbout() {
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(nil)
+    }
+
     @objc private func quit() {
         NSApp.terminate(nil)
     }
@@ -207,9 +238,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// Accessibility grant, which leaves everything switched on but inert.
     /// The second used to look exactly like a working app.
     func refreshIcon() {
-        let anythingOn = settings.isEnabled || settings.handlesDragging
         let trusted = AXIsProcessTrusted()
-        statusItem.button?.appearsDisabled = !anythingOn || !trusted
+        statusItem.button?.appearsDisabled = !anythingIsOn || !trusted || unsupportedReason != nil
         statusItem.button?.toolTip = trusted
             ? "InfinitePointer"
             : "InfinitePointer — needs Accessibility permission"

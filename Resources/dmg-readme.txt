@@ -47,13 +47,21 @@ what lets it move the pointer, press and release the mouse button, and mark
 your finger's motion as dragging. Nothing happens without it.
 
 The app asks the first time it launches. If you miss the prompt, its menu bar
-icon shows a warning and offers to open the right settings page: System
+icon stays dimmed, and its menu offers to open the right settings page: System
 Settings > Privacy & Security > Accessibility, where InfinitePointer needs to
 be switched on.
 
 If it is already listed there and switched on but still does nothing, remove it
 with the minus button and add it back. The permission is tied to a specific
-version of the app, and an update replaces it.
+version of the app, so expect to do this after every update.
+
+
+UPDATING
+--------
+
+Quit InfinitePointer from its menu first, then drag the new version onto
+Applications and choose Replace. Steps 2 and 3 above, and the Accessibility
+permission, are needed again.
 
 Input Monitoring is NOT needed. If something asks for it, it is not this app.
 
@@ -77,8 +85,10 @@ USING IT
 
 There is nothing to learn: drag as you already do, and both fixes apply.
 
-The menu bar icon has switches for each feature, how fast the edge pan travels,
-how wide the edge band is, how long the app waits for a tap to become a drag,
-and whether it starts at login. Everything is on by default.
+It works with the built-in trackpad and with a Magic Trackpad.
+
+The menu bar icon has a switch for each feature, how fast the edge pan travels,
+how wide the edge band is, and whether the app starts at login. Both features
+are on by default; starting at login is not.
 
 Nothing about your trackpad, your pointer, or anything else leaves your Mac.

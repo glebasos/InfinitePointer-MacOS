@@ -11,6 +11,11 @@ let package = Package(
             swiftSettings: [
                 .unsafeFlags(["-Osize"], .when(configuration: .release))
             ]
-        )
+        ),
+        .testTarget(
+            name: "InfinitePointerTests",
+            dependencies: ["InfinitePointer"],
+            path: "Tests/InfinitePointerTests"
+        ),
     ]
 )
